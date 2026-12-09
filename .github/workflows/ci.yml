@@ -32,8 +32,9 @@ jobs:
           $rt = & tools/report-target.ps1 | Select-Object -Last 1
           New-Item -ItemType Directory -Force ci-bridge | Out-Null
           & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /warn:4 /optimize+ /platform:x64 /target:exe /out:ci-bridge\SurrounSyncBridge.exe `
-            /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.VisualBasic.dll /r:System.Web.Extensions.dll `
-            bridge\SurrounSyncBridge.cs bridge\Common.cs bridge\Diagnose.cs bridge\Realms.cs $rt
+            /win32manifest:bridge\app.manifest `
+            /r:System.Core.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll `
+            bridge\AssemblyInfo.cs bridge\SurrounSyncBridge.cs bridge\Common.cs bridge\Diagnose.cs bridge\Realms.cs $rt
           if ($LASTEXITCODE -ne 0) { throw "csc failed" }
       - name: Tests
         shell: pwsh

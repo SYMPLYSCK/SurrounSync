@@ -16,7 +16,7 @@ try:
         f.write('namespace SurrounSyncShared { static class ReportTarget { public const string Webhook = ""; } }\n')
     exe = os.path.join(work, "test-voice.exe")
     cmd = [CSC, "/nologo", "/platform:x64", "/target:exe", "/main:TestVoice", "/out:" + exe,
-           "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:Microsoft.VisualBasic.dll",
+           "/r:System.Core.dll", "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
            "/r:System.Web.Extensions.dll", os.path.join(REPO, "tools", "test-voice.cs")]
     cmd += [os.path.join(REPO, "bridge", n) for n in ("SurrounSyncBridge.cs", "Common.cs", "Diagnose.cs", "Realms.cs")]
     cmd.append(stub)

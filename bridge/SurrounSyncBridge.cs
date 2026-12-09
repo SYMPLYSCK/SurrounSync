@@ -1834,7 +1834,7 @@ class Bridge
             if (text.Length == 0 || text.Length > 64 || !System.Text.RegularExpressions.Regex.IsMatch(text, "^[A-Za-z0-9-]+$")) { Log("clip: refused"); return; }
             System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                try { if (!Realms.Clip(text)) Console.Error.WriteLine("clip: clip.exe failed"); }
+                try { if (!Realms.Clip(text)) Console.Error.WriteLine("clip: clipboard write failed"); }
                 catch (Exception e) { Console.Error.WriteLine("clip: " + e.Message); }
             });
         }
