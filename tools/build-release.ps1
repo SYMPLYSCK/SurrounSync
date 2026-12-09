@@ -105,10 +105,10 @@ $za.Dispose(); $fs.Close()
 $ReportTarget = & (Join-Path $PSScriptRoot 'report-target.ps1') | Select-Object -Last 1
 $Out = Join-Path $Dist 'SurrounSyncSetup.exe'
 & $Csc /nologo /optimize+ /platform:anycpu /target:winexe "/out:$Out" `
-    "/win32icon:$(Join-Path $Repo 'installer\SurrounSync.ico')" "/resource:$Zip,payload.zip" "/resource:$(Join-Path $Repo 'installer\SurrounSync.png'),logo.png" `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll `
-    /r:System.IO.Compression.FileSystem.dll /r:Microsoft.VisualBasic.dll `
-    (Join-Path $Repo 'installer\Setup.cs') (Join-Path $Repo 'bridge\Common.cs') (Join-Path $Repo 'bridge\Diagnose.cs') $ReportTarget
+    "/win32manifest:$(Join-Path $Repo 'installer\app.manifest')" "/win32icon:$(Join-Path $Repo 'installer\SurrounSync.ico')" "/resource:$Zip,payload.zip" "/resource:$(Join-Path $Repo 'installer\SurrounSync.png'),logo.png" `
+    /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll `
+    /r:System.IO.Compression.FileSystem.dll `
+    (Join-Path $Repo 'installer\AssemblyInfo.cs') (Join-Path $Repo 'installer\Setup.cs') (Join-Path $Repo 'bridge\Common.cs') (Join-Path $Repo 'bridge\Diagnose.cs') $ReportTarget
 if ($LASTEXITCODE -ne 0) { throw "csc failed (setup)" }
 # the same files as a plain zip + version.json, for other installers (tools/make-modzip.py)
 python -I (Join-Path $PSScriptRoot 'make-modzip.py') $P $Dist

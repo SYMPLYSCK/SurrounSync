@@ -580,14 +580,56 @@ class Realms
         return "ok " + code + (copied ? " copied" : " nocopy");
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    static extern bool EmptyClipboard();
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    static extern bool CloseClipboard();
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GlobalLock(IntPtr hMem);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalUnlock(IntPtr hMem);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GlobalFree(IntPtr hMem);
+
     internal static bool Clip(string text)
     {
-        var p = new System.Diagnostics.Process();
-        p.StartInfo = new System.Diagnostics.ProcessStartInfo("clip.exe") { UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true };
-        p.Start();
-        p.StandardInput.Write(text);
-        p.StandardInput.Close();
-        return p.WaitForExit(5000) && p.ExitCode == 0;
+        const uint CF_UNICODETEXT = 13;
+        const uint GMEM_MOVEABLE = 0x0002;
+        if (text == null) text = "";
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (OpenClipboard(IntPtr.Zero))
+            {
+                IntPtr hGlobal = IntPtr.Zero;
+                try
+                {
+                    if (!EmptyClipboard()) return false;
+                    byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+                    hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+                    if (hGlobal == IntPtr.Zero) return false;
+                    IntPtr ptr = GlobalLock(hGlobal);
+                    if (ptr == IntPtr.Zero) return false;
+                    try { System.Runtime.InteropServices.Marshal.Copy(bytes, 0, ptr, bytes.Length); }
+                    finally { GlobalUnlock(hGlobal); }
+                    if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero) return false;
+                    hGlobal = IntPtr.Zero;   // clipboard now owns the handle
+                    return true;
+                }
+                finally
+                {
+                    if (hGlobal != IntPtr.Zero) GlobalFree(hGlobal);
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(20);
+        }
+        return false;
     }
 
     string Rename(string id, string name)

@@ -203,6 +203,64 @@ namespace SurrounSyncShared
         [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint size);
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+            string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes,
+            uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(
+            Microsoft.Win32.SafeHandles.SafeFileHandle device, uint ioControlCode,
+            byte[] inBuffer, int inBufferSize, IntPtr outBuffer, int outBufferSize,
+            out int bytesReturned, IntPtr overlapped);
+
+        static bool CreateJunction(string link, string target)
+        {
+            const uint GENERIC_WRITE = 0x40000000;
+            const uint FILE_SHARE_ALL = 0x00000007;
+            const uint OPEN_EXISTING = 3;
+            const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+            const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+            const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
+            const uint IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
+
+            string fullTarget = Path.GetFullPath(target).TrimEnd('\\');
+            if (fullTarget.Length == 2 && fullTarget[1] == ':') fullTarget += "\\";
+            byte[] subBytes = Encoding.Unicode.GetBytes(@"\??\" + fullTarget);
+            byte[] printBytes = Encoding.Unicode.GetBytes(fullTarget);
+            int dataLen = 8 + subBytes.Length + 2 + printBytes.Length + 2;
+            byte[] buf = new byte[8 + dataLen];
+            using (var ms = new MemoryStream(buf))
+            using (var bw = new BinaryWriter(ms))
+            {
+                bw.Write(IO_REPARSE_TAG_MOUNT_POINT);
+                bw.Write((ushort)dataLen);
+                bw.Write((ushort)0);
+                bw.Write((ushort)0);
+                bw.Write((ushort)subBytes.Length);
+                bw.Write((ushort)(subBytes.Length + 2));
+                bw.Write((ushort)printBytes.Length);
+                bw.Write(subBytes);
+                bw.Write((ushort)0);
+                bw.Write(printBytes);
+                bw.Write((ushort)0);
+            }
+
+            Directory.CreateDirectory(link);
+            using (var h = CreateFileW(link, GENERIC_WRITE, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+            {
+                if (h.IsInvalid) { try { Directory.Delete(link); } catch { } return false; }
+                int ret;
+                if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, buf.Length, IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                {
+                    try { Directory.Delete(link); } catch { }
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public static bool Ascii(string s)
         {
             foreach (char c in s) if (c > 126 || c < 32) return false;
@@ -238,10 +296,7 @@ namespace SurrounSyncShared
                     File.ReadAllText(Path.Combine(link, ".surrounsync_alias")).Trim() == target) return link;
                 Directory.CreateDirectory(root);
                 if (Directory.Exists(link)) Directory.Delete(link);   // a stale junction (deletes the link only)
-                var psi = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"")
-                { UseShellExecute = false, CreateNoWindow = true };
-                using (var p = Process.Start(psi)) p.WaitForExit(10000);
-                if (!Directory.Exists(link)) return null;
+                if (!CreateJunction(link, target) || !Directory.Exists(link)) return null;
                 File.WriteAllText(Path.Combine(link, ".surrounsync_alias"), target);   // (lands in the real folder)
                 return link;
             }
@@ -432,6 +487,15 @@ namespace SurrounSyncShared
         static extern bool GlobalMemoryStatusEx([System.Runtime.InteropServices.In, System.Runtime.InteropServices.Out] MemStatus m);
 
         // RAM and commit (RAM + page file: what Windows can still hand out - a full one freezes or kills the game)
+        public static bool TryGetMemory(out ulong totalPhys, out ulong availPhys)
+        {
+            var m = new MemStatus();
+            if (!GlobalMemoryStatusEx(m)) { totalPhys = 0; availPhys = 0; return false; }
+            totalPhys = m.TotalPhys;
+            availPhys = m.AvailPhys;
+            return true;
+        }
+
         public static string Memory()
         {
             var m = new MemStatus();
@@ -901,8 +965,9 @@ namespace SurrounSyncShared
         {
             try
             {
-                var pc = new Microsoft.VisualBasic.Devices.ComputerInfo();
-                return (pc.TotalPhysicalMemory >> 30) + " GB RAM, " + (pc.AvailablePhysicalMemory >> 30) + " GB free";
+                ulong total, avail;
+                if (!Dumps.TryGetMemory(out total, out avail)) return "?";
+                return (total >> 30) + " GB RAM, " + (avail >> 30) + " GB free";
             }
             catch { return "?"; }
         }
@@ -1206,25 +1271,37 @@ namespace SurrounSyncShared
             try
             {
                 // the game's name in the query itself: the newest 60 of ALL programs were often other apps only (audit N48)
-                var psi = new ProcessStartInfo("wevtutil.exe",
-                    "qe Application /q:\"*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 172800000]]"
-                    + " and EventData[Data='" + Game.Exe + "']]\" /f:text /rd:true /c:60")
-                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-                using (var p = Process.Start(psi))
+                string query = "*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 172800000]]"
+                    + " and EventData[Data='" + Game.Exe + "']]";
+                var elq = new System.Diagnostics.Eventing.Reader.EventLogQuery(
+                    "Application", System.Diagnostics.Eventing.Reader.PathType.LogName, query);
+                elq.ReverseDirection = true;
+                var sw = Stopwatch.StartNew();
+                int n = 0;
+                using (var reader = new System.Diagnostics.Eventing.Reader.EventLogReader(elq))
                 {
-                    var read = p.StandardOutput.ReadToEndAsync();
-                    if (!read.Wait(10000))
+                    System.Diagnostics.Eventing.Reader.EventRecord rec;
+                    while (n < 60 && (rec = reader.ReadEvent()) != null)
                     {
-                        try { p.Kill(); } catch (InvalidOperationException) { /* exited just now - nothing to stop */ }
-                        throw new TimeoutException("wevtutil took over 10 s");
+                        using (rec)
+                        {
+                            if (sw.ElapsedMilliseconds > 10000) throw new TimeoutException("event log query took over 10 s");
+                            string desc = "";
+                            try { desc = rec.FormatDescription() ?? ""; } catch { }
+                            string entry = string.Format(
+                                "Event[{0}]:\r\n  Log Name: {1}\r\n  Source: {2}\r\n  Date: {3}\r\n  Event ID: {4}\r\n  Description:\r\n{5}",
+                                n, rec.LogName ?? "Application", rec.ProviderName ?? "",
+                                rec.TimeCreated.HasValue ? rec.TimeCreated.Value.ToString("yyyy-MM-ddTHH:mm:ss.fff") : "",
+                                rec.Id, desc);
+                            if (entry.IndexOf("SurrounDead", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                sb.AppendLine(entry.TrimEnd());
+                                n++;
+                            }
+                        }
                     }
-                    string all = read.Result;
-                    p.WaitForExit(2000);
-                    int n = 0;
-                    foreach (var ev in all.Split(new[] { "Event[" }, StringSplitOptions.RemoveEmptyEntries))
-                        if (ev.IndexOf("SurrounDead", StringComparison.OrdinalIgnoreCase) >= 0) { sb.AppendLine("Event[" + ev.TrimEnd()); n++; }
-                    if (n == 0) sb.AppendLine("No crash, hang or error report of the game in Windows' log (last 2 days).");
                 }
+                if (n == 0) sb.AppendLine("No crash, hang or error report of the game in Windows' log (last 2 days).");
             }
             catch (Exception e) { sb.AppendLine("Windows event log not read: " + e.Message); }
             Add(z, "windows/events.txt", Encoding.UTF8.GetBytes(Diagnose.Scrub(sb.ToString())));
