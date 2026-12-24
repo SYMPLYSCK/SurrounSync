@@ -686,6 +686,7 @@ local function upload(final, done)
         return
     end
     if character then
+        if final then backups.take_live({ realm = id, coop = S.coop }, "on leaving") end
         local ok, err = realm.store_character(id, character)
         if not ok then log.error("realmplay: Realm character not stored: " .. tostring(err))
         elseif final then backups.take_realm(id, realm.char_dir(id), "after leaving") end

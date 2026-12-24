@@ -475,7 +475,8 @@ namespace SurrounSyncSetup
                 RemoveOldPds(game, mods, rec);
                 Progress(70);
 
-                Unblock(target); Unblock(ue); Unblock(Path.Combine(w64, "dwmapi.dll"));
+                string marked = Fresh(target);
+                if (marked != null) Log("WARNING: not written again, Windows may ask before the connector starts: " + marked);
                 {
                     string how, alias = LocalAlias.Ensure(w64, out how);
                     if (how != "plain")
@@ -613,7 +614,8 @@ namespace SurrounSyncSetup
             else Log("The game folder from the install wasn't found - removing the rest.");
             string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SurrounDead");
             try { foreach (var f in Directory.GetFiles(local, "mirror_*")) if (!f.EndsWith(".sav")) TryDelete(f); } catch { }
-            Unregister();
+            string notGone = Unregister();
+            if (notGone != null) Log("WARNING: " + notGone);
             string bk = Path.Combine(local, "Saved", "SurrounSyncBackups");
             if (!Directory.Exists(bk) && Directory.Exists(Path.Combine(local, "Saved", "MirrorBackups"))) bk = Path.Combine(local, "Saved", "MirrorBackups");
             Log("Your saves (and their backups in " + bk + ") were kept.");
@@ -832,16 +834,40 @@ namespace SurrounSyncSetup
         }
         static void TryDelete(string f) { try { if (File.Exists(f)) { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } } catch { } }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFile(string path);
-        static void Unblock(string path)
+        // An exe left by an install from a zip Windows unpacked keeps the zip's download mark, and Windows then asks
+        // before the game starts the bridge. Written again as a new file it carries none (a new file has no streams of
+        // the old one). Deleting the mark itself (its ":Zone.Identifier" stream) is what malware does to get past
+        // SmartScreen, which antivirus looks for (GitHub #7). The game's DLLs are loaded without that check.
+        // (what wasn't written again, for the log; null: all of it)
+        static string Fresh(string dir)
         {
+            var left = new List<string>();
             try
             {
-                if (File.Exists(path)) DeleteFile(path + ":Zone.Identifier");
-                else if (Directory.Exists(path))
-                    foreach (var f in Directory.GetFiles(path, "*", SearchOption.AllDirectories)) DeleteFile(f + ":Zone.Identifier");
+                if (Directory.Exists(dir))
+                    foreach (var f in Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories))
+                        if (!FreshFile(f)) left.Add(Path.GetFileName(f));
             }
-            catch { }
+            catch (Exception e) { left.Add(e.Message); }
+            return left.Count == 0 ? null : string.Join(", ", left);
+        }
+        static bool FreshFile(string f)
+        {
+            string tmp = f + ".new";
+            try
+            {
+                File.WriteAllBytes(tmp, File.ReadAllBytes(f));
+                File.SetAttributes(f, FileAttributes.Normal);
+                File.Delete(f);
+                File.Move(tmp, f);
+                return true;
+            }
+            catch
+            {
+                // (in use - a bridge still running: left as it was; gone with the copy not in its place: put back)
+                try { if (!File.Exists(f) && File.Exists(tmp)) File.Move(tmp, f); else TryDelete(tmp); } catch { }
+                return false;
+            }
         }
 
         const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SurrounSync";
@@ -894,33 +920,68 @@ namespace SurrounSyncSetup
             catch { }
         }
 
-        static void Unregister()
+        // (what couldn't be removed, for the log; null: all of it)
+        static string Unregister()
         {
             try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\MirrorCoop", false); } catch { }
             try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
             try { if (Directory.Exists(StartMenuDir)) Directory.Delete(StartMenuDir, true); } catch { }
             try { TryDelete(RecordFile); TryDelete(Path.Combine(Release.AppDir, "update_check.txt")); } catch { }
+            // The kept setup may be this very exe (Apps & features runs it), which can't be deleted while it runs; it can
+            // be renamed on its own drive though: out of the folder into %TEMP% (Windows' clean-up removes it), and the
+            // folder goes now. A hidden cmd that waited and deleted it after (ping & del) is what malware does to remove
+            // itself (antivirus, GitHub #7). Elsewhere (another drive): the setup is left there, said in the log.
             string kept = Path.Combine(Release.AppDir, Release.SetupName);
-            try
+            string self = null, left = null;
+            try { self = Path.GetFullPath(Process.GetCurrentProcess().MainModule.FileName); } catch (Exception e) { left = e.Message; }
+            if (self != null && File.Exists(kept) && string.Equals(self, Path.GetFullPath(kept), StringComparison.OrdinalIgnoreCase))
             {
-                Process.Start(new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 4 > nul & del /f /q \"" + kept + "\" & rmdir /s /q \"" + Release.AppDir + "\"")
-                { CreateNoWindow = true, UseShellExecute = false });
+                try { File.Move(kept, Path.Combine(Path.GetTempPath(), "SurrounSyncSetup-removed-" + DateTime.Now.Ticks + ".exe")); }
+                catch (Exception e) { left = e.Message; }
             }
-            catch { }
+            try { if (Directory.Exists(Release.AppDir)) Directory.Delete(Release.AppDir, true); }
+            catch (Exception e) { left = left ?? e.Message; }
+            return Directory.Exists(Release.AppDir)
+                ? "Couldn't remove " + Release.AppDir + " (" + (left ?? "in use") + ") - delete it yourself once this window is closed."
+                : null;
         }
 
+        // Through the shell's own shortcut object (IShellLink), not the script host's WScript.Shell: a dropper making
+        // itself a shortcut uses that one, which antivirus counts against an exe (GitHub #7).
         static void Shortcut(string lnk, string target, string args, string desc)
         {
-            var t = Type.GetTypeFromProgID("WScript.Shell");
-            object sh = Activator.CreateInstance(t);
-            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
-            var st = sc.GetType();
-            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
-            st.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { args });
-            st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { desc });
-            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { target + ",0" });
-            st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+            var link = (IShellLinkW)new ShellLink();
+            link.SetPath(target);
+            link.SetArguments(args);
+            link.SetDescription(desc);
+            link.SetIconLocation(target, 0);
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(lnk, true);
         }
+    }
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLink { }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int max, IntPtr findData, int flags);
+        void GetIDList(out IntPtr pidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int max);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int max);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int show);
+        void SetShowCmd(int show);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string rel, int reserved);
+        void Resolve(IntPtr hwnd, int flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
     }
 
     class Finding
@@ -1742,12 +1803,12 @@ namespace SurrounSyncSetup
             if (latest == null) { latestLabel.Text = "Checking for the newest release…"; return; }
             if (latest == "") { latestLabel.Text = "Newest release: couldn't check (offline?)."; latestLabel.ForeColor = UI.Dim; return; }
             int c = Release.Compare(latest, thisVersion);
-            latestLabel.Text = "Newest release: " + latest + (c > 0 ? " - newer than this setup. Click DOWNLOAD & INSTALL to get it." : " - this setup is current.");
+            latestLabel.Text = "Newest release: " + latest + (c > 0 ? " - newer than this setup. Click GET " + latest + " for its download page." : " - this setup is current.");
             latestLabel.ForeColor = c > 0 ? UI.Green : UI.Dim;
             if (c > 0 && latestInfo != null && latestInfo.SetupUrl != null && !busy)
             {
                 primaryAction = "download";
-                primary.Text = "DOWNLOAD & INSTALL " + latest;
+                primary.Text = "GET " + latest;
                 primary.Enabled = true;
             }
         }
@@ -1839,7 +1900,7 @@ namespace SurrounSyncSetup
                     else if (what == "report") ok = MakeReport(g, inst.Log, reportMessage);
                     else if (what == "check") { var found = Doctor.Check(g); ok = Doctor.Print(found, Say); ShowFixable(found); }
                     else if (what == "fix") { var found = Doctor.FixAll(g, inst, Say); ShowFixable(found); ok = true; }
-                    else if (what == "download") ok = DownloadAndRun(g, inst.Log, inst.Progress);
+                    else if (what == "download") ok = OpenReleasePage(inst.Log);
                     else
                     {
                         if (waitGame && Game.IsGame(g) && Game.Running(g))
@@ -1877,15 +1938,15 @@ namespace SurrounSyncSetup
             fix.Invalidate();
         }
 
-        bool DownloadAndRun(string g, Action<string> say, Action<int> progress)
+        // The newer release's page, where its setup is downloaded by the player. A setup that downloads an exe into
+        // %TEMP% and starts it is what a dropper does (antivirus, GitHub #7), and nothing checked the file it started.
+        bool OpenReleasePage(Action<string> say)
         {
-            say("Downloading SurrounSync " + latestInfo.Version + "…");
-            string tmp = Path.Combine(Path.GetTempPath(), "SurrounSyncSetup-" + latestInfo.Version + ".exe");
-            string err;
-            if (!Release.Download(latestInfo.SetupUrl, tmp, progress, out err)) { say("WARNING: download failed: " + err); return false; }
-            say("Starting the new setup…");
-            Process.Start(new ProcessStartInfo(tmp, "--install --game \"" + g + "\"" + (waitGame ? " --wait-game" : ""))
-            { UseShellExecute = true });
+            string url = latestInfo.PageUrl != null && latestInfo.PageUrl.StartsWith("https://github.com/" + Release.Repo + "/", StringComparison.OrdinalIgnoreCase)
+                ? latestInfo.PageUrl : "https://github.com/" + Release.Repo + "/releases/latest";
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception e) { say("WARNING: couldn't open your browser (" + e.Message + ") - go to " + url); return false; }
+            say("SurrounSync " + latestInfo.Version + "'s page is open in your browser: download " + Release.SetupName + " there and run it.");
             return true;
         }
 

@@ -517,7 +517,11 @@ end
 -- The ghost's radiation means nothing here: its Geiger is stopped and its radiation put back to full the frame it
 -- starts (it fades in over 1 s), with the component's timers (the damage tick once at 0). Radiation zones never
 -- radiate it (BP_RadiationArea_Sphere only takes GetPlayerCharacter(0)).
+-- Game build 27632406: DecreaseRadiation also warns under 15 and 5 (GameFunctionLibrary.WarnValueIsBelow ->
+-- CreateNotificationUI, decompiled) on this game's own screen, whoever's component it is. Put back every frame, the
+-- ghost's warned when one hit took it from full to under 15, so its full is GHOST_RAD (and no Geiger starts above 99).
 local RAD_PATH = "/Game/Blueprints/Components/RadiationComponent.RadiationComponent_C"
+local GHOST_RAD = 10000.0
 local rad = { cls = nil, comp = nil, of = nil, quieted = 0 }
 local function quiet_radiation(g)
     if rad.of ~= addr or not util.valid(rad.comp) then
@@ -526,6 +530,7 @@ local function quiet_radiation(g)
         if not util.valid(rad.cls) then return end
         pcall(function() rad.comp = g:GetComponentByClass(rad.cls) end)
         if not util.valid(rad.comp) then rad.comp = nil; return end
+        pcall(function() rad.comp.MaxRadiation = GHOST_RAD; rad.comp.CurrentRadiation = GHOST_RAD end)
     end
     local c, geiger, cur, max = rad.comp, nil, nil, nil
     pcall(function() geiger = c.Geiger end)

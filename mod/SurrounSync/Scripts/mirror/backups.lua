@@ -13,14 +13,16 @@ backups.LAYOUT = {
     sidecars = { "_SDQuests.sav", "_SkillTree.sav", "_Quests.sav" },
 }
 
-local saves_dir, root, kept, version = nil, nil, 10, "?"
+local saves_dir, root, kept, kept_live, version = nil, nil, 10, 12, "?"
 
 local README = [[
 SurrounSync backups of your SurrounDead saves.
 
 Every folder in here is one save; inside it, every dated folder is one complete copy of that save, taken
 before co-op touched it ("before joining", "before going home", ...). The oldest copy of each save is the
-one from before you first used co-op - it is never deleted automatically.
+one from before you first used co-op - it is never deleted automatically. "co-op character" copies hold only the
+character you played in a friend's world (taken every few minutes there and when you leave): restoring one puts that
+character into your save and leaves your world as it is.
 
 The easy way back: open the co-op menu in the game -> Backups -> Restore (it applies when you restart).
 The folder "SurrounSync Realms" holds your character of each Realm (one folder per Realm id). Bring one back in the
@@ -40,7 +42,7 @@ function backups.root() return root end
 local function slot_dir(slot) return root .. "\\" .. slot end
 
 function backups.configure(c)
-    saves_dir, kept, version = c.saves_dir, c.kept or 10, c.version or "?"
+    saves_dir, kept, kept_live, version = c.saves_dir, c.kept or 10, c.kept_live or 12, c.version or "?"
     root = parent(saves_dir) .. "\\SurrounSyncBackups"
     local old = parent(saves_dir) .. "\\MirrorBackups"
     if savefs.dir_exists(old) then
@@ -112,32 +114,58 @@ local function write_index(slot, entries)
     return savefs.write(index_path(slot), table.concat(out, "\n") .. "\n")
 end
 
+-- Two pools, oldest out first: the save's copies (kept) and the characters played in co-op saves (kind "live",
+-- kept_live), so a long co-op session's character copies never push the save's own copies out. Never pruned: the
+-- pinned first copy, a "character" one (a co-op character that didn't go home), the one a restore waits for.
 local function prune(slot, entries)
     local req = backups.pending_restore()
-    local function prunable(e)
-        return not e.pinned and e.kind ~= "character" and not (req and req.slot == slot and req.folder == e.folder)
+    local function pool(e)
+        if e.pinned or e.kind == "character" or (req and req.slot == slot and req.folder == e.folder) then return nil end
+        return e.kind == "live" and "live" or "copies"
     end
-    local unpinned = 0
-    for _, e in ipairs(entries) do if prunable(e) then unpinned = unpinned + 1 end end
-    if unpinned <= kept then return end
+    local count, limit = { copies = 0, live = 0 }, { copies = kept, live = kept_live }
+    for _, e in ipairs(entries) do
+        local p = pool(e)
+        if p then count[p] = count[p] + 1 end
+    end
+    if count.copies <= limit.copies and count.live <= limit.live then return end
     local drop, keep = {}, {}
     for _, e in ipairs(entries) do
-        if prunable(e) and unpinned > kept then drop[#drop + 1] = e; unpinned = unpinned - 1
+        local p = pool(e)
+        if p and count[p] > limit[p] then drop[#drop + 1] = e; count[p] = count[p] - 1
         else keep[#keep + 1] = e end
     end
     if not write_index(slot, keep) then return end
     for _, e in ipairs(drop) do savefs.rmdir(slot_dir(slot) .. "\\" .. e.folder) end
 end
 
+-- A co-op character's own world (t: the session log): where the player stood before the join and the own world's
+-- bed (beds' home key, set at the join). The character in a co-op save stands in the friend's world, with the
+-- friend's bed while there: a restore of it puts these back, as going home does (Sentinel R6).
+local function own_world_of(t, own)
+    if type(t) ~= "table" or not own then return nil, nil end
+    local home = type(t.home) == "string" and t.home:find("^%S+ %S+ %S+ %S+$") and t.home or nil
+    local bed
+    local ok, beds = pcall(require, "mirror.beds")
+    if ok then
+        local got
+        ok, got = pcall(function() return beds.get(beds.home_key(own)) end)
+        if ok and type(got) == "string" and got:find("^%d %S+ %S+ %S+ %S+ %S+ %S+ %S+$") then bed = got end
+    end
+    return home, bed
+end
+
+-- o.session (kinds live and character): the session log of the co-op save the character comes from (own_world_of)
 function backups.take(o)
     local slot, from, kind, reason = o.slot, o.from or o.slot, o.kind or "full", o.reason or "backup"
     local src = saves_dir .. "\\" .. from
     local files = {}
     local function add(path, name, sidecar) if savefs.exists(path) then files[#files + 1] = { path, name, sidecar } end end
     if o.dir then
-        -- a Realm character: kept by plain file name in its own folder, no world
+        -- a Realm character: kept by plain file name in its own folder, no world (sidecar_from: a co-op save's
+        -- sidecars, named after it next to its folder)
         for _, f in ipairs(backups.LAYOUT.player) do add(o.dir .. "\\" .. f, f) end
-        for _, x in ipairs(backups.LAYOUT.sidecars) do add(o.dir .. "\\" .. x, x, true) end
+        for _, x in ipairs(backups.LAYOUT.sidecars) do add(o.sidecar_from and (o.sidecar_from .. x) or (o.dir .. "\\" .. x), x, true) end
     else
         if kind == "full" then for _, f in ipairs(backups.LAYOUT.world) do add(src .. "\\" .. f, f) end end
         for _, f in ipairs(backups.LAYOUT.player) do add(src .. "\\" .. f, f) end
@@ -193,11 +221,16 @@ function backups.take(o)
         if data ~= f[4] then return fail("read-back of " .. dst .. " differs from the source") end
         lines[#lines + 1] = string.format("file %s %d %s%s", f[2], #data, f[5], f[3] and " sidecar" or "")
     end
-    local pinned = #entries == 0 and not o.dir   -- (a Realm keeps its newest copies only)
+    local pinned = #entries == 0 and not o.dir and kind ~= "live"   -- (a Realm keeps its newest copies only)
     local time = os.date("%Y-%m-%d %H:%M:%S")
-    local manifest = table.concat({ "mirrorcoop-backup 1", "slot=" .. slot, "time=" .. time, "reason=" .. reason,
-        "kind=" .. kind, "pinned=" .. (pinned and "1" or "0"), "version=" .. version }, "\n") .. "\n"
-        .. table.concat(lines, "\n") .. "\n"
+    local head = { "mirrorcoop-backup 1", "slot=" .. slot, "time=" .. time, "reason=" .. reason,
+        "kind=" .. kind, "pinned=" .. (pinned and "1" or "0"), "version=" .. version }
+    if o.session and not o.dir then
+        local home, bed = own_world_of(o.session, slot)
+        if home then head[#head + 1] = "home=" .. home end
+        if bed then head[#head + 1] = "bed=" .. bed end
+    end
+    local manifest = table.concat(head, "\n") .. "\n" .. table.concat(lines, "\n") .. "\n"
     if not savefs.write(dir .. "\\backup.txt", manifest) then return fail("can't write backup.txt") end
     wrote_manifest = true
     entries[#entries + 1] = { folder = name, time = time, reason = reason, kind = kind, pinned = pinned, version = version }
@@ -250,6 +283,21 @@ function backups.pending_restore()
 end
 
 function backups.cancel_restore() savefs.remove(request_path()) end
+
+-- The character being played in a session's co-op save (t: the session log's own, coop, realm), as the last save
+-- left it: a co-op guest's goes with the own save's backups under its names, a Realm character with that Realm's.
+-- Kind "live", its own pool. The same character as the newest live copy: that one's folder, nothing written.
+function backups.take_live(t, reason)
+    if not (root and t and t.coop) then return nil, "no backup folder" end
+    if t.realm then
+        local key = backups.realm_key(t.realm)
+        if not key then return nil, "no backup folder for this Realm" end
+        local coop = saves_dir .. "\\" .. t.coop
+        return backups.take{ slot = key, dir = coop, sidecar_from = coop, kind = "live", reason = reason }
+    end
+    if not t.own then return nil, "the session has no own save" end
+    return backups.take{ slot = t.own, from = t.coop, kind = "live", reason = reason, session = t }
+end
 
 -- ---- Realm characters ----
 -- The character a Realm keeps for me (realm.lua's character folder: Player.sav, PlayerInfo.sav and the sidecars by plain

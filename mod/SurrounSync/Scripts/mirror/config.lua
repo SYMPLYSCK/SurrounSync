@@ -124,6 +124,8 @@ local config = {
         destroy_ghost_on_save = true,  -- keeps the other player out of your save files
         respawn_delay = 0.5,
         backups_kept = 10,             -- per save, plus the first one (never deleted)
+        live_backup_minutes = 5,       -- a copy of the character played in a co-op / Realm save this often (0 = off)
+        live_backups_kept = 12,        -- per save / Realm, apart from the copies above
         checkpoints = true,            -- save shortly after items change hands between players
         checkpoint_delay = 10.0,
         checkpoint_min_interval = 90.0, -- any save (also the game's autosave) restarts this

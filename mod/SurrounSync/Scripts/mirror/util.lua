@@ -484,6 +484,14 @@ local function track_add(t, o)
     local a = util.addr(o)
     if a and not t.set[a] then t.set[a] = util.class_name(o) or true; t.list[#t.list + 1] = o end
 end
+-- cls -> { fn, ... }: told of each object BeginPlay adds to that class's list (a walk's objects are not: the caller reads
+-- the list for those)
+local added_fns = {}
+function util.on_instance(cls, fn)
+    local fs = added_fns[cls]
+    if not fs then fs = {}; added_fns[cls] = fs end
+    fs[#fs + 1] = fn
+end
 -- (a parent's BeginPlay runs for its children: a child also goes into the list kept under the hooked class itself -
 -- prefabs.lua lists "PrefabMaster_C", and every site that came after the first walk was missing from it for the
 -- 30 min until the next walk: a site the guest spawned was never removed when the host's went, DBG-20261101-007)
@@ -499,6 +507,8 @@ local function on_begin(self, path)
             track_add(t, o)
             local a = util.addr(o)
             if a then t.born = t.born or {}; t.born[a] = os.clock() end
+            local fs = added_fns[k]
+            if fs then for _, fn in ipairs(fs) do pcall(fn, o) end end
         end
     end
 end
@@ -715,6 +725,12 @@ function util.instances(cls, hooks, group)
         end
     end
     return t.list, t.walked
+end
+-- The class is walked again on its next util.instances call: a caller found its list short (an object whose BeginPlay
+-- the hook never saw). One walk a frame and TRACK_GAP between re-walks still hold.
+function util.instances_rewalk(cls)
+    local t = tracked[cls]
+    if t and t.walked then t.due = 0 end
 end
 -- World reset: the old objects are freed - drop them untouched; every class is walked again.
 function util.instances_reset()

@@ -160,35 +160,6 @@ namespace SurrounSyncShared
             catch { return null; }
         }
 
-        public static bool Download(string url, string path, Action<int> progress, out string error)
-        {
-            error = null;
-            try
-            {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-                var req = (HttpWebRequest)WebRequest.Create(url);
-                req.UserAgent = "SurrounSync-Updater";
-                req.Timeout = 30000; req.ReadWriteTimeout = 30000;
-                using (var resp = req.GetResponse())
-                using (var src = resp.GetResponseStream())
-                using (var dst = File.Create(path))
-                {
-                    long total = resp.ContentLength, done = 0;
-                    var buf = new byte[65536];
-                    int n;
-                    while ((n = src.Read(buf, 0, buf.Length)) > 0)
-                    {
-                        dst.Write(buf, 0, n);
-                        done += n;
-                        if (progress != null && total > 0) progress((int)(done * 100 / total));
-                    }
-                    // a connection that closes early just ends the stream: without this a cut-off setup was run
-                    if (total > 0 && done != total) throw new IOException("download cut off at " + done + " of " + total + " bytes");
-                }
-                return true;
-            }
-            catch (Exception e) { error = e.Message; try { File.Delete(path); } catch { } return false; }
-        }
     }
 
     // The mod's Lua reaches %LOCALAPPDATA%\SurrounDead through the old ANSI file API, which can't spell every
@@ -225,6 +196,45 @@ namespace SurrounSyncShared
             catch { return null; }
         }
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle dev, uint code, byte[] inBuf, int inSize,
+            IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+        // An empty folder made a junction (a mount point) to target, the way mklink /J does - here, not by a hidden
+        // cmd.exe: a program starting hidden shells is counted against it by antivirus (GitHub #3 / #7).
+        static bool MakeJunction(string link, string target)
+        {
+            string full = Path.GetFullPath(target).TrimEnd('\\');
+            byte[] sub = Encoding.Unicode.GetBytes(@"\??\" + full), print = Encoding.Unicode.GetBytes(full);
+            int dataLen = 8 + sub.Length + 2 + print.Length + 2;
+            var buf = new byte[8 + dataLen];
+            Action<int, int> u16 = (at, v) => { buf[at] = (byte)v; buf[at + 1] = (byte)(v >> 8); };
+            BitConverter.GetBytes(0xA0000003u).CopyTo(buf, 0);   // IO_REPARSE_TAG_MOUNT_POINT
+            u16(4, dataLen);
+            u16(8, 0); u16(10, sub.Length);                       // the substitute name, then its 0
+            u16(12, sub.Length + 2); u16(14, print.Length);       // the name shown, then its 0
+            sub.CopyTo(buf, 16);
+            print.CopyTo(buf, 16 + sub.Length + 2);
+            Directory.CreateDirectory(link);
+            bool ok = false;
+            // GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+            using (var h = CreateFile(link, 0x40000000, 0, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero))
+            {
+                int got;
+                if (!h.IsInvalid) ok = DeviceIoControl(h, 0x000900A4 /* FSCTL_SET_REPARSE_POINT */, buf, buf.Length, IntPtr.Zero, 0, out got, IntPtr.Zero);
+            }
+            if (!ok)
+            {
+                try { Directory.Delete(link); }
+                catch (IOException) { ok = false; /* not empty after all: left as it is, no alias made */ }
+                catch (UnauthorizedAccessException) { ok = false; /* (same) */ }
+            }
+            return ok && Directory.Exists(link);
+        }
+
         static string Junction(string target)
         {
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SurrounSync", "links");
@@ -238,10 +248,7 @@ namespace SurrounSyncShared
                     File.ReadAllText(Path.Combine(link, ".surrounsync_alias")).Trim() == target) return link;
                 Directory.CreateDirectory(root);
                 if (Directory.Exists(link)) Directory.Delete(link);   // a stale junction (deletes the link only)
-                var psi = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"")
-                { UseShellExecute = false, CreateNoWindow = true };
-                using (var p = Process.Start(psi)) p.WaitForExit(10000);
-                if (!Directory.Exists(link)) return null;
+                if (!MakeJunction(link, target)) return null;
                 File.WriteAllText(Path.Combine(link, ".surrounsync_alias"), target);   // (lands in the real folder)
                 return link;
             }
@@ -410,18 +417,6 @@ namespace SurrounSyncShared
 
     public static class Dumps
     {
-        [System.Runtime.InteropServices.DllImport("dbghelp.dll", SetLastError = true)]
-        static extern bool MiniDumpWriteDump(IntPtr process, int processId, Microsoft.Win32.SafeHandles.SafeFileHandle file,
-            int type, IntPtr exception, IntPtr userStream, IntPtr callback);
-
-        // every thread's stack + module list, no heap (a few MB): where each thread is, not what it holds
-        public static void Write(Process p, string path)
-        {
-            using (var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite))
-                if (!MiniDumpWriteDump(p.Handle, p.Id, fs.SafeFileHandle, 0x1000 | 0x20, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
-                    throw new System.ComponentModel.Win32Exception();
-        }
-
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         class MemStatus
         {
@@ -548,7 +543,7 @@ namespace SurrounSyncShared
         }
 
         // Which threads use CPU over one second: a spinning game thread (a loop) vs everything waiting (a deadlock or I/O).
-        static string Busy(Process p)
+        internal static string Busy(Process p)
         {
             var before = new Dictionary<int, TimeSpan>();
             // (a thread that ended meanwhile is skipped)
@@ -584,16 +579,13 @@ namespace SurrounSyncShared
             try { busy = Busy(p); } catch (Exception e) { busy = "CPU sample failed: " + e.Message; }
             string note = string.Format("frozen {0:0} s{1} | {2} | {3} | {4}{5}", secs, startPart + LoadPart(), busy, Dumps.Memory(),
                 DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), StepPart());
-            if (sessionDumps >= MaxDumps) { log("watch: still frozen (" + note + ") - no more dumps this session"); return; }
+            if (sessionDumps >= MaxDumps) { log("watch: still frozen (" + note + ") - no more notes this session"); return; }
             sessionDumps++;
             Directory.CreateDirectory(HangDir);
             string name = "hang-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + dumps;
-            try
-            {
-                Dumps.Write(p, Path.Combine(HangDir, name + ".dmp"));
-                log("watch: game frozen - dump " + name + ".dmp (" + note + ")");
-            }
-            catch (Exception e) { log("watch: game frozen (" + note + "), dump failed: " + e.Message); }
+            // (no dump of the game's memory any more: a program that dumps another process is how password stealers read
+            // lsass, and antivirus counts the call itself against the connector - GitHub #3 / #7)
+            log("watch: game frozen - note " + name + ".txt (" + note + ")");
             File.WriteAllText(Path.Combine(HangDir, name + ".txt"), note + "\r\n");
             // keep the newest few
             var old = new List<FileInfo>(new DirectoryInfo(HangDir).GetFiles("hang-*"));
@@ -608,9 +600,25 @@ namespace SurrounSyncShared
         public static string Create(string win64, out string error, bool lite) { return Create(win64, out error, lite, null); }
 
         public static string OutDir;   // tests: where report zips go instead of the desktop
+        public static string LocalDir; // tests: the game's %LOCALAPPDATA% folder (SurrounDead)
+        public static bool NoSystem;   // tests: no dump of a running game, no game-watch freezes, no Windows records
+
+        public static string Create(string win64, out string error, bool lite, string message) { return Create(win64, out error, lite, message, null); }
+
+        // the file name a partner's log goes under in the zip: letters, digits, - _ and space only (no path in it)
+        public static string SafeName(string s)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in s ?? "") sb.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == ' ' ? c : '_');
+            string r = sb.ToString().Trim();
+            if (r.Length > 40) r = r.Substring(0, 40).Trim();
+            return r.Trim('_', ' ').Length == 0 ? "player" : r;
+        }
 
         // message = what the player typed into the bug report box (kept as message.txt in the zip and shown with the post)
-        public static string Create(string win64, out string error, bool lite, string message)
+        // partners = the other players' recent SurrounSync logs, fetched over the link for this report (their name, the
+        // log's end; null: asked, no answer); null when nobody was asked
+        public static string Create(string win64, out string error, bool lite, string message, IList<KeyValuePair<string, string>> partners)
         {
             error = null;
             try
@@ -626,14 +634,26 @@ namespace SurrounSyncShared
                 string zip = lite ? Path.Combine(Path.GetTempPath(), "SurrounSync-report-small.zip")
                     : Path.Combine(desk, "SurrounSync-report-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip");
                 tail = lite ? 3 * 1024 * 1024 : 0;
-                string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SurrounDead");
+                string local = LocalDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SurrounDead");
                 using (var fs = new FileStream(zip, FileMode.Create))
                 using (var z = new ZipArchive(fs, ZipArchiveMode.Create))
                 {
                     message = string.IsNullOrEmpty(message) || message.Trim() == "" ? null : Diagnose.Scrub(message.Trim());
-                    Add(z, "report.txt", Encoding.UTF8.GetBytes(Diagnose.Scrub(Summary(win64, local, message))));
+                    Add(z, "report.txt", Encoding.UTF8.GetBytes(Diagnose.Scrub(Summary(win64, local, message, partners))));
                     if (message != null)
                         Add(z, "message.txt", Encoding.UTF8.GetBytes(message));
+                    // (each scrubbed by its own player's bridge before it was sent - their user name too - and again here)
+                    if (partners != null)
+                    {
+                        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var p in partners)
+                        {
+                            if (p.Value == null) continue;
+                            string n = SafeName(p.Key), name = n;
+                            for (int i = 2; !used.Add(name); i++) name = n + " " + i;
+                            Add(z, "partner/" + name + "/mirror_log.txt", Encoding.UTF8.GetBytes(Diagnose.Scrub(p.Value)));
+                        }
+                    }
                     if (win64 != null)
                     {
                         foreach (var n in new[] { "mirror_log.txt", "mirror_log.1.txt", "mirror_log.2.txt", "mirror_settings.txt", "mirror_role.txt" })
@@ -662,9 +682,12 @@ namespace SurrounSyncShared
                             var fi = new FileInfo(f);
                             if (fi.Length < 8 * 1024 * 1024 && !(lite && fi.Extension.ToLowerInvariant() == ".dmp")) AddFile(z, f, "crash/" + fi.Name);
                         }
-                    AddHangDump(z, lite, win64);
-                    AddWatchHangs(z, lite);
-                    AddWindows(z);
+                    if (!NoSystem)
+                    {
+                        AddHangNote(z, win64);
+                        AddWatchHangs(z, lite);
+                        AddWindows(z);
+                    }
                     if (win64 != null)
                         foreach (var n in Diagnose.StepRings)
                         {
@@ -769,13 +792,13 @@ namespace SurrounSyncShared
             catch { return null; }
         }
 
-        static string Summary(string win64, string local, string message)
+        static string Summary(string win64, string local, string message, IList<KeyValuePair<string, string>> partners)
         {
             var sb = new StringBuilder();
             sb.AppendLine("SurrounSync bug report - " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             sb.AppendLine("Send this zip to the SurrounSync developer along with what you were doing when it went wrong.");
             sb.AppendLine();
-            try { sb.Append(Diagnose.Text(Diagnose.Run(win64, local), message)); }
+            try { sb.Append(Diagnose.Text(Diagnose.Run(win64, local, partners), message)); }
             catch (Exception e) { sb.AppendLine("(diagnosis failed: " + e.Message + ")"); }
             sb.AppendLine();
             sb.AppendLine("==================== SYSTEM DETAILS ====================");
@@ -948,25 +971,28 @@ namespace SurrounSyncShared
             catch { }
         }
 
-        public const long MaxUpload = 9L * 1024 * 1024;
         public const long MaxStore = 90L * 1024 * 1024;   // the Realm server's report store (realms-backend MAX_REPORT)
 
-        public static bool CanSend { get { return ReportTarget.Webhook.StartsWith("https://") || ReportTarget.Webhook.StartsWith("http://127.0.0.1:"); } }
-
-        // The full report (crash and hang dumps the Discord post can't carry) also goes to the Realm server, where the
-        // mod's makers read every one (tools/reports.py). A build with a local test webhook stores only where
-        // SURROUNSYNC_TEST_REPORT_STORE says (a local server), so tests never reach the real one; null: not stored.
+        // A report goes to the Realm server: it keeps the zip (the mod's makers read every one, tools/reports.py) and posts
+        // its summary to the makers' Discord with its own webhook. Until 1.1.4 the connector posted to that webhook
+        // itself, its address in every copy: a program holding a Discord webhook that uploads a zip of the PC's files is
+        // what password stealers look like, and Defender flagged the mod (GitHub #3 / #7). A build without a report
+        // address (ReportTarget.Store, tools/report-target.ps1) sends only where SURROUNSYNC_TEST_REPORT_STORE says (a
+        // local server), so tests never reach the real one; null: not sent.
+        public static bool CanSend { get { return StoreUrl() != null; } }
         static string StoreUrl()
         {
             string t = Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_REPORT_STORE") ?? "";
             if (t.StartsWith("http://127.0.0.1:")) return t.TrimEnd('/');
-            return ReportTarget.Webhook.StartsWith("https://") ? "https://surrounsync-realms.surrounsync-realms.workers.dev" : null;
+            return ReportTarget.Store.StartsWith("https://") ? ReportTarget.Store.TrimEnd('/') : null;
         }
 
         // the stored report's name, or null (error says why)
-        public static string Store(string file, string level, out string error)
+        public static string Store(string file, string level, out string error) { string post; return Store(file, level, out error, out post); }
+        // post: the token the server gave for this report's Discord post (null: none)
+        public static string Store(string file, string level, out string error, out string post)
         {
-            error = null;
+            error = post = null;
             string url = StoreUrl();
             if (url == null) { error = "no report store"; return null; }
             try
@@ -987,8 +1013,11 @@ namespace SurrounSyncShared
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var rd = new StreamReader(resp.GetResponseStream()))
                 {
-                    var m = Regex.Match(rd.ReadToEnd(), "\"name\"\\s*:\\s*\"(\\d{10}-[A-Z]{4,8}-[0-9A-Z]{8}\\.zip)\"");
+                    string answer = rd.ReadToEnd();
+                    var m = Regex.Match(answer, "\"name\"\\s*:\\s*\"(\\d{10}-[A-Z]{4,8}-[0-9A-Z]{8}\\.zip)\"");
                     if (!m.Success) { error = "the report store sent no name"; return null; }
+                    var p = Regex.Match(answer, "\"post\"\\s*:\\s*\"([A-Za-z0-9_-]{16,64})\"");
+                    if (p.Success) post = p.Groups[1].Value;
                     return m.Groups[1].Value;
                 }
             }
@@ -1001,7 +1030,42 @@ namespace SurrounSyncShared
             catch (Exception e) { error = e.Message; return null; }
         }
 
-        public static bool Send(string zip, string win64, out string error)
+        // The stored report's Discord post, made by the server (see CanSend): the summary made here, scrubbed. true: posted
+        // (false with error null: the server has no webhook set)
+        public static bool PostSummary(string name, string post, string title, string text, string who, out string error)
+        {
+            error = null;
+            string url = StoreUrl();
+            if (url == null) { error = "no report store"; return false; }
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                var data = Encoding.UTF8.GetBytes("{\"post\":" + JsonString(post) + ",\"title\":" + JsonString(title)
+                    + ",\"text\":" + JsonString(text) + ",\"who\":" + JsonString(who) + "}");
+                var req = (HttpWebRequest)WebRequest.Create(url + "/v1/reports/" + name + "/post");
+                req.Method = "POST";
+                req.ContentType = "application/json";
+                req.ContentLength = data.Length;
+                req.Timeout = req.ReadWriteTimeout = 120000;
+                req.UserAgent = "SurrounSync";
+                using (var rs = req.GetRequestStream()) rs.Write(data, 0, data.Length);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var rd = new StreamReader(resp.GetResponseStream()))
+                    return Regex.IsMatch(rd.ReadToEnd(), "\"posted\"\\s*:\\s*true");
+            }
+            catch (WebException we)
+            {
+                var r = we.Response as HttpWebResponse;
+                error = r != null ? "the report server answered " + (int)r.StatusCode : we.Message;
+                return false;
+            }
+            catch (Exception e) { error = e.Message; return false; }
+        }
+
+        public static bool Send(string zip, string win64, out string error) { return Send(zip, win64, out error, null); }
+
+        // partners: as for Create (the smaller copy made when the zip is too big carries them too)
+        public static bool Send(string zip, string win64, out string error, IList<KeyValuePair<string, string>> partners)
         {
             error = null;
             if (!CanSend) { error = "this build has no report address"; return false; }
@@ -1018,58 +1082,28 @@ namespace SurrounSyncShared
                     }
                 }
                 catch { }
-                if (new FileInfo(zip).Length > MaxUpload)
+                // the whole zip when the store takes it, else a smaller copy
+                if (new FileInfo(zip).Length > MaxStore)
                 {
                     string e2;
-                    file = Create(win64, out e2, true, message);
+                    file = Create(win64, out e2, true, message, partners);
                     if (file == null) { error = "couldn't make a smaller copy: " + e2; return false; }
-                    if (new FileInfo(file).Length > MaxUpload) { error = "the report is too big to send"; return false; }
+                    if (new FileInfo(file).Length > MaxStore) { error = "the report is too big to send"; return false; }
                 }
                 string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SurrounDead");
                 var dg = Diagnose.Run(win64, local);
                 var tri = Classify(win64);
                 string level = Diagnose.Rank(tri.Level) > Diagnose.Rank(dg.Level) ? tri.Level : dg.Level;
                 if (Duplicate(dg.Fingerprint, message, out error)) return false;
-                // the full one when the store takes it, else the smaller copy the post carries
-                string storeFile = new FileInfo(zip).Length <= MaxStore ? zip : file, storeErr;
-                string stored = Store(storeFile, level, out storeErr);
-                string storeLine = stored != null ? "\nFull report: `" + stored + "`" + (storeFile != zip ? " (the small copy: the full one is over 90 MB)" : "")
-                    : storeErr == "no report store" ? "" : "\nFull report not stored: " + Trunc(storeErr ?? "?", 100);
-                string icon = level == "CRITICAL" ? "🔴" : level == "ERROR" ? "🟠" : level == "MINOR" ? "🟡" : "🟢";
-                string desc = Diagnose.Scrub(Post(dg, message));
-                string who = Reporter();
-                // one click to the player's Steam profile, to message them about the report
-                var sid = Regex.Match(who, @"\((7656\d{13})\)$");
-                string reply = sid.Success ? "\n[Message them on Steam](<https://steamcommunity.com/profiles/" + sid.Groups[1].Value + ">)" : "";
-                string json = "{\"content\":" + JsonString(icon + " **" + level + "** bug report" + (who != "" ? " from " + who : "") + reply + storeLine)
-                    + ",\"embeds\":[{\"title\":" + JsonString(Trunc(icon + " " + dg.Top.Title, 250))
-                    + ",\"description\":" + JsonString(Trunc(desc, 4000)) + ",\"color\":" + Diagnose.ColorOf(level) + "}]}";
-                string uploadName = "SurrounSync-" + level + "-" + Path.GetFileName(zip).Replace("SurrounSync-report-", "");
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-                string b = "----SurrounSync" + DateTime.Now.Ticks.ToString("x");
-                var req = (HttpWebRequest)WebRequest.Create(ReportTarget.Webhook);
-                req.Method = "POST";
-                req.ContentType = "multipart/form-data; boundary=" + b;
-                req.Timeout = 120000;
-                req.UserAgent = "SurrounSync";
-                using (var body = new MemoryStream())
-                {
-                    Action<string> w = t => { var x = Encoding.UTF8.GetBytes(t); body.Write(x, 0, x.Length); };
-                    w("--" + b + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n" + json + "\r\n");
-                    w("--" + b + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + uploadName
-                        + "\"\r\nContent-Type: application/zip\r\n\r\n");
-                    var data = File.ReadAllBytes(file);
-                    body.Write(data, 0, data.Length);
-                    w("\r\n--" + b + "--\r\n");
-                    req.ContentLength = body.Length;
-                    using (var rs = req.GetRequestStream()) body.WriteTo(rs);
-                }
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                {
-                    int code = (int)resp.StatusCode;
-                    if (code < 200 || code >= 300) { error = "the report server answered " + code; return false; }
-                }
+                string post, storeErr;
+                string stored = Store(file, level, out storeErr, out post);
+                if (stored == null) { error = storeErr; return false; }
+                // (stored = the makers have it; the Discord post is the heads-up, a failed one is said but not a failure)
                 Remember(dg.Fingerprint);
+                string icon = level == "CRITICAL" ? "🔴" : level == "ERROR" ? "🟠" : level == "MINOR" ? "🟡" : "🟢";
+                string desc = Diagnose.Scrub(Post(dg, message)), perr = "the server gave no post token";
+                if (post == null || !PostSummary(stored, post, Trunc(icon + " " + dg.Top.Title, 250), Trunc(desc, 4000), Reporter(), out perr))
+                    error = perr != null ? "stored as " + stored + ", but its Discord post failed: " + perr : null;
                 return true;
             }
             catch (WebException we)
@@ -1154,9 +1188,10 @@ namespace SurrounSyncShared
         }
 
         // A frozen game leaves no crash report (a guest froze 7 times in saves and fights, 2026-10-27): a report made
-        // while it hangs takes a small dump - every thread's stack, no heap - that shows what the game is stuck in.
+        // while it hangs says so, with what its threads use. (It took a dump of the game's memory until 1.1.4: antivirus
+        // counts a program dumping another one against it - that is how password stealers read lsass.)
         public static string HangProcess = Path.GetFileNameWithoutExtension(Game.Exe);   // tests: a frozen stand-in
-        static void AddHangDump(ZipArchive z, bool lite, string win64)
+        static void AddHangNote(ZipArchive z, string win64)
         {
             var procs = new List<Process>(Process.GetProcessesByName(HangProcess));
             // two installs on one PC: only this install's game (when it can be told apart)
@@ -1167,15 +1202,11 @@ namespace SurrounSyncShared
                 try
                 {
                     if (p.Responding) continue;   // (asks the game's window, waits up to 5 s)
-                    string tmp = Path.Combine(Path.GetTempPath(), "SurrounSync-hang-" + Process.GetCurrentProcess().Id + "-" + p.Id + ".dmp");
-                    Dumps.Write(p, tmp);
-                    long len = new FileInfo(tmp).Length;
-                    bool keep = len < (lite ? 12L : 64L) * 1024 * 1024;
-                    if (keep) Add(z, "hang/SurrounDead-hang.dmp", File.ReadAllBytes(tmp));
-                    note = "The game was not responding when this report was made. Dump: " + (len / 1024) + " KB" + (keep ? "" : " - too big, left out");
-                    try { File.Delete(tmp); } catch { }
+                    string busy;
+                    try { busy = GameWatch.Busy(p); } catch (Exception e) { busy = "CPU sample failed: " + e.Message; }
+                    note = "The game was not responding when this report was made. " + busy + " | " + Dumps.Memory();
                 }
-                catch (Exception e) { note = "The game was not responding when this report was made; no dump: " + e.Message; }
+                catch (Exception e) { note = "The game was not responding when this report was made (" + e.Message + ")"; }
                 Add(z, "hang/hang.txt", Encoding.UTF8.GetBytes(note + "\r\n"));
             }
         }
@@ -1205,28 +1236,45 @@ namespace SurrounSyncShared
             sb.AppendLine(Dumps.Memory());
             try
             {
-                // the game's name in the query itself: the newest 60 of ALL programs were often other apps only (audit N48)
-                var psi = new ProcessStartInfo("wevtutil.exe",
-                    "qe Application /q:\"*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 172800000]]"
-                    + " and EventData[Data='" + Game.Exe + "']]\" /f:text /rd:true /c:60")
-                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-                using (var p = Process.Start(psi))
+                // the game's name in the query itself: the newest 60 of ALL programs were often other apps only (audit N48).
+                // Read here, not by a hidden wevtutil.exe: a program starting hidden system tools is counted against it by
+                // antivirus (players' Defender flagged the mod, GitHub #3 / #7)
+                string q = "*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 172800000]]"
+                    + " and EventData[Data='" + Game.Exe + "']]";
+                var read = System.Threading.Tasks.Task.Run(() =>
                 {
-                    var read = p.StandardOutput.ReadToEndAsync();
-                    if (!read.Wait(10000))
-                    {
-                        try { p.Kill(); } catch (InvalidOperationException) { /* exited just now - nothing to stop */ }
-                        throw new TimeoutException("wevtutil took over 10 s");
-                    }
-                    string all = read.Result;
-                    p.WaitForExit(2000);
+                    var t = new StringBuilder();
                     int n = 0;
-                    foreach (var ev in all.Split(new[] { "Event[" }, StringSplitOptions.RemoveEmptyEntries))
-                        if (ev.IndexOf("SurrounDead", StringComparison.OrdinalIgnoreCase) >= 0) { sb.AppendLine("Event[" + ev.TrimEnd()); n++; }
-                    if (n == 0) sb.AppendLine("No crash, hang or error report of the game in Windows' log (last 2 days).");
-                }
+                    var query = new System.Diagnostics.Eventing.Reader.EventLogQuery("Application",
+                        System.Diagnostics.Eventing.Reader.PathType.LogName, q) { ReverseDirection = true };
+                    using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(query))
+                        for (var ev = r.ReadEvent(); ev != null && n < 60; ev = r.ReadEvent())
+                            using (ev)
+                            {
+                                string desc = null;
+                                try { desc = ev.FormatDescription(); }
+                                catch (System.Diagnostics.Eventing.Reader.EventLogException) { desc = null; /* no message text for it: its raw values below */ }
+                                if (desc == null)
+                                {
+                                    var parts = new List<string>();
+                                    foreach (var p in ev.Properties) parts.Add(Convert.ToString(p.Value));
+                                    desc = string.Join(" | ", parts);
+                                }
+                                if (desc.IndexOf("SurrounDead", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                t.AppendFormat("Event[{0}] {1:yyyy-MM-dd HH:mm:ss} id {2} {3}\r\n{4}\r\n", n++, ev.TimeCreated, ev.Id,
+                                    ev.ProviderName, desc.TrimEnd());
+                            }
+                    if (n == 0) t.AppendLine("No crash, hang or error report of the game in Windows' log (last 2 days).");
+                    return t.ToString();
+                });
+                if (!read.Wait(10000)) throw new TimeoutException("the event log took over 10 s");
+                sb.Append(read.Result);
             }
-            catch (Exception e) { sb.AppendLine("Windows event log not read: " + e.Message); }
+            catch (Exception e)
+            {
+                var inner = e is AggregateException && e.InnerException != null ? e.InnerException : e;
+                sb.AppendLine("Windows event log not read: " + inner.Message);
+            }
             Add(z, "windows/events.txt", Encoding.UTF8.GetBytes(Diagnose.Scrub(sb.ToString())));
         }
 

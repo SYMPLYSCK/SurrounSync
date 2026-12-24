@@ -107,6 +107,46 @@ static class TestReport
         Check(g.Missing.Any(m => m.Contains("other player") && m.Contains("Dilucaa")), "asks for the other player's report");
     }
 
+    // upgrade 2026-12-23: the other players' logs fetched over the link go into the report, under safe names
+    static void PartnerLogsAreInTheReport()
+    {
+        Console.WriteLine("partner_logs_are_in_the_report");
+        string d = Dir("partner");
+        Log(d, "mirror_log.txt", new[] { L("11:00:00", "INFO", "phase1[host]: rx 20/s"), L("11:00:01", "WARN", "notify: Lost connection to Dilucaa.") }, DateTime.Now);
+        var partners = new List<KeyValuePair<string, string>> {
+            new KeyValuePair<string, string>("Dilucaa", "12:00:00 [INFO] Dilucaa's line, mail x@example.com\n"),
+            new KeyValuePair<string, string>("Bob", null),
+            new KeyValuePair<string, string>("..\\..\\evil:/", "evil's line\n"),
+            new KeyValuePair<string, string>("Dilucaa", "the second Dilucaa\n") };
+        var g = Diagnose.Run(Path.Combine(d, "win64"), Path.Combine(d, "local"), partners);
+        Check(g.Missing.Any(m => m.Contains("recent SurrounSync log of Dilucaa") && m.Contains("partner folder")), "says whose log is in the report");
+        Check(g.Missing.Any(m => m.Contains("Asked Bob") && m.Contains("no answer")), "...and who was asked but didn't answer");
+        Check(!g.Missing.Any(m => m.StartsWith("Only this player's")), "...not that only this player's files are in it");
+        Check(Run(d).Missing.Any(m => m.StartsWith("Only this player's") && m.Contains("Dilucaa")), "nobody asked: the old line");
+        Check(Report.SafeName("..\\..\\evil:/") == "______evil__" && Report.SafeName("../..") == "player" && Report.SafeName("a/b") == "a_b"
+              && Report.SafeName("Jo Ann-2") == "Jo Ann-2" && Report.SafeName(null) == "player",
+              "names go into the zip without a path: " + Report.SafeName("..\\..\\evil:/") + ", " + Report.SafeName("../.."));
+        File.WriteAllText(Path.Combine(d, "win64", Game.Exe), "");
+        string outDir = Path.Combine(d, "out");
+        Directory.CreateDirectory(outDir);
+        Report.OutDir = outDir;
+        string err;
+        string zip = Report.Create(Path.Combine(d, "win64"), out err, false, null, partners);
+        Check(zip != null, "the zip is made (" + (err ?? "ok") + ")");
+        if (zip == null) return;
+        using (var a = ZipFile.OpenRead(zip))
+        {
+            var names = a.Entries.Select(e => e.FullName).Where(n => n.StartsWith("partner/")).OrderBy(n => n).ToList();
+            Check(names.SequenceEqual(new[] { "partner/______evil__/mirror_log.txt", "partner/Dilucaa 2/mirror_log.txt", "partner/Dilucaa/mirror_log.txt" }),
+                  "one file per answer, two of one name kept apart, none for the one that didn't answer (" + string.Join(", ", names) + ")");
+            string text = new StreamReader(a.GetEntry("partner/Dilucaa/mirror_log.txt").Open()).ReadToEnd();
+            Check(text.Contains("Dilucaa's line") && !text.Contains("x@example.com"), "the log is there, scrubbed again");
+            string rep = new StreamReader(a.GetEntry("report.txt").Open()).ReadToEnd();
+            Check(rep.Contains("recent SurrounSync log of Dilucaa"), "report.txt says so too");
+        }
+        Report.OutDir = null;
+    }
+
     static void BridgeThatNeverCameUpIsNamed()
     {
         Console.WriteLine("bridge_that_never_came_up_is_named");
@@ -252,11 +292,14 @@ static class TestReport
     {
         Console.WriteLine("sensitive_data_is_filtered");
         string user = Environment.UserName;
-        string raw = "webhook https://discord.com/api/webhooks/123456/abcDEF_ghi and password=hunter2 token: abc123 " +
+        // (a webhook's token is 68 characters: hidden as a long token; the connector names no webhook pattern of its
+        // own, a stealer-like string to antivirus, GitHub #7)
+        string hook = string.Concat(System.Linq.Enumerable.Repeat("Xy9_", 17));
+        string raw = "webhook https://discord.com/api/webhooks/123456789012345678/" + hook + " and password=hunter2 token: abc123 " +
                      "mail me@example.com path C:\\Users\\" + user + "\\AppData\\x key " + new string('A', 60) +
                      " | bridge: password set | password cleared";
         string s = Diagnose.Scrub(raw);
-        Check(!s.Contains("abcDEF") && s.Contains("[webhook hidden]"), "webhook addresses are hidden");
+        Check(!s.Contains(hook), "webhook addresses are hidden (their token)");
         Check(!s.Contains("hunter2") && !s.Contains("abc123"), "passwords and tokens are hidden");
         Check(!s.Contains("me@example.com"), "e-mail addresses are hidden");
         Check(user.Length < 2 || !s.Contains("\\Users\\" + user + "\\"), "the Windows user name is hidden in paths");
@@ -333,10 +376,11 @@ static class TestReport
         Check(sw.ElapsedMilliseconds < 15000, "a huge log is diagnosed in reasonable time");
     }
 
-    // a guest's game froze 7 times with no crash report (2026-10-27): a report made while the game hangs carries a dump
-    static void FrozenGameGetsAHangDump()
+    // a guest's game froze 7 times with no crash report (2026-10-27): a report made while the game hangs says so, with
+    // its threads' CPU and the memory left - no dump of the game's memory (antivirus counts that against the connector)
+    static void FrozenGameGetsAHangNote()
     {
-        Console.WriteLine("frozen_game_gets_a_hang_dump");
+        Console.WriteLine("frozen_game_gets_a_hang_note");
         string self = Process.GetCurrentProcess().MainModule.FileName;
         var p = Process.Start(new ProcessStartInfo(self, "--hang") { UseShellExecute = false });
         try
@@ -356,13 +400,14 @@ static class TestReport
             if (zip == null) return;
             using (var a = ZipFile.OpenRead(zip))
             {
-                var dump = a.GetEntry("hang/SurrounDead-hang.dmp");
                 var note = a.GetEntry("hang/hang.txt");
                 string text = note != null ? new StreamReader(note.Open()).ReadToEnd() : "";
-                Check(dump != null && dump.Length > 1024, "the frozen game's dump is packed (" + text.Trim() + ")");
-                Check(text.Contains("not responding"), "hang.txt says the game wasn't responding");
+                Check(text.Contains("not responding") && text.Contains("busiest") && text.Contains("commit"),
+                    "hang.txt says the game wasn't responding, with CPU per thread and memory (" + text.Trim() + ")");
                 var hangs = a.Entries.Where(e => e.FullName.StartsWith("hang/")).Select(e => e.FullName).ToList();
-                Check(hangs.Count == 2, "only the frozen process is dumped, not this responding one (" + string.Join(", ", hangs) + ")");
+                // (crash/*.dmp may come along: the game's own crash minidumps, read from its crash folder)
+                Check(hangs.Count == 1 && hangs[0] == "hang/hang.txt",
+                    "only the frozen process is noted, and it isn't dumped (" + string.Join(", ", hangs) + ")");
             }
         }
         finally
@@ -372,7 +417,7 @@ static class TestReport
         }
     }
 
-    // the bridge's game watch catches a freeze by itself: CPU per thread + a dump at 8 s, a freeze finding in the report
+    // the bridge's game watch catches a freeze by itself: CPU per thread + memory at 8 s (no dump), a freeze finding in the report
     static void GameWatchCatchesAFreeze()
     {
         Console.WriteLine("game_watch_catches_a_freeze");
@@ -392,7 +437,7 @@ static class TestReport
             string[] notes = Directory.Exists(GameWatch.HangDirOverride) ? Directory.GetFiles(GameWatch.HangDirOverride, "hang-*.txt") : new string[0];
             string all; lock (lines) all = string.Join("\n", lines);
             Check(all.Contains("watch: the game stopped responding"), "the watch notices the frozen window");
-            Check(dumps.Length == 1 && new FileInfo(dumps[0]).Length > 1024, "a dump is written by itself after 8 s (" + dumps.Length + ")");
+            Check(dumps.Length == 0 && notes.Length == 1, "a note is written by itself after 8 s, no dump of the game (" + notes.Length + ", " + dumps.Length + ")");
             string note = notes.Length > 0 ? File.ReadAllText(notes[0]) : "";
             Check(note.Contains("busiest") && note.Contains("commit"), "the note has CPU per thread and memory (" + note.Trim() + ")");
             Check(all.Contains("watch: game ") && all.Contains("MB private"), "a health line is logged");
@@ -471,6 +516,33 @@ static class TestReport
             Check(fr != null && !fr.Cause.Contains("dump in hang/"), "a short stall's cause doesn't point to a dump it doesn't have");
         }
         finally { GameWatch.HangDirOverride = noHangs; }
+    }
+
+    // report 2026-12-02: the connector's "slow disk" lines (real ones) each sat inside a game stall; the report names them
+    static void SlowDiskIsNamed()
+    {
+        Console.WriteLine("slow_disk_is_named");
+        string d = Dir("slowdisk");
+        string bl = Path.Combine(d, "local", "mirror_bridge.log");
+        File.WriteAllLines(bl, new[] {
+            "20:16:44 slow disk: writing mirror_index_from2.txt took 845 ms (antivirus or a busy disk?) - the link keeps running, only file updates wait",
+            "20:21:47 slow disk: writing mirror_link_guest.txt took 1033 ms (antivirus or a busy disk?) - the link keeps running, only file updates wait",
+            "20:22:02 loop stuck in blob send for 4.376 s" });
+        var g = Run(d);
+        var f = Find(g, "held SurrounSync's files");
+        Check(f != null && f.Count == 2 && f.Severity == "MINOR" && f.What.Contains("worst 1033 ms") && f.Evidence.Count == 2,
+            "two slow disk lines are one MINOR finding with the worst time (" + (f == null ? "none" : f.Count + "x " + f.Severity + " " + f.What) + ")");
+        var more = new List<string>();
+        for (int i = 0; i < 7; i++) more.Add("21:0" + i + ":00 slow disk: writing mirror_lobby.txt took " + (600 + i) + " ms (antivirus or a busy disk?)");
+        File.AppendAllLines(bl, more);
+        g = Run(d);
+        f = Find(g, "held SurrounSync's files");
+        Check(f != null && f.Count == 9 && f.Severity == "ERROR" && f.Evidence.Count == 5 && f.Evidence[4].Contains("606 ms"),
+            "nine minutes of them are an ERROR with the newest five as evidence (" + (f == null ? "none" : f.Count + "x " + f.Severity) + ")");
+        File.SetLastWriteTime(bl, DateTime.Now.AddHours(-5));
+        Check(Find(Run(d), "held SurrounSync's files") == null, "an old connector log's lines aren't this session's");
+        File.WriteAllLines(bl, new[] { "20:00:00 bridge idle up - my id 7656" });
+        Check(Find(Run(d), "held SurrounSync's files") == null, "no slow disk line, no finding");
     }
 
     // audit N35/N36/N4: a friend's game freeze is named as such, the peer name has no state word, a load isn't a freeze
@@ -598,6 +670,64 @@ static class TestReport
         File.WriteAllBytes(bad, Encoding.ASCII.GetBytes("this is not a zip file at all, really not"));
         Check(Report.Store(bad, "ERROR", out err) == null && err == "the report store answered 400", "a file that isn't a zip is refused (" + err + ")");
         Check(Report.Store(zip, "WHATEVER", out err) != null, "an unknown level goes as INFO (" + err + ")");
+
+        // the Discord post is made by the server (its own webhook, a secret); the connector sends the summary with the
+        // token its upload got. SURROUNSYNC_TEST_REPORT_HOOK_PORT: the server's REPORT_WEBHOOK is
+        // http://127.0.0.1:<port>/hook, and a stand-in Discord here answers it
+        string post;
+        name = Report.Store(zip, "ERROR", out err, out post);
+        Check(name != null && post != null && post.Length >= 32, "the upload gives a post token (" + (name ?? err) + ")");
+        Check(!Report.PostSummary(name ?? "x", new string('A', 32), "Freeze", "froze", "Bob", out err) && err == "the report server answered 403",
+            "a wrong token posts nothing (" + err + ")");
+        int port;
+        if (!int.TryParse(Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_REPORT_HOOK_PORT"), out port))
+        {
+            Console.WriteLine("  (no stand-in Discord given: the post itself not checked)");
+            return;
+        }
+        var hook = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
+        hook.Start();
+        string got = null;
+        var t = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                using (var c = hook.AcceptTcpClient())
+                using (var s = c.GetStream())
+                {
+                    var buf = new MemoryStream();
+                    var b = new byte[65536];
+                    int head = -1, len = 0;
+                    while (head < 0 || buf.Length < head + len)
+                    {
+                        int n = s.Read(b, 0, b.Length);
+                        if (n <= 0) break;
+                        buf.Write(b, 0, n);
+                        string txt = Encoding.UTF8.GetString(buf.ToArray());
+                        if (head < 0 && (head = txt.IndexOf("\r\n\r\n")) >= 0)
+                        {
+                            head += 4;
+                            var m = System.Text.RegularExpressions.Regex.Match(txt, "(?i)content-length:\\s*(\\d+)");
+                            len = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                        }
+                    }
+                    got = Encoding.UTF8.GetString(buf.ToArray());
+                    var ok = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    s.Write(ok, 0, ok.Length);
+                }
+            }
+            catch (Exception e) { got = "stand-in failed: " + e.Message; }
+        });
+        t.Start();
+        bool posted = Report.PostSummary(name, post, "Freeze \"7\"", "**What happened:** froze\nline 2", "Bob (76561190000000002)", out err);
+        t.Join(15000);
+        hook.Stop();
+        Check(posted && err == null, "the right token: the server posts it (" + err + ")");
+        Check(got != null && got.Contains("\"title\":\"Freeze \\\"7\\\"\"") && got.Contains("froze\\nline 2") && got.Contains("Bob")
+            && got.Contains("steamcommunity.com/profiles/76561190000000002") && got.Contains(name),
+            "Discord gets the summary sent from here, the stored name and the Steam link");
+        Check(!Report.PostSummary(name, post, "Freeze", "froze", "Bob", out err) && err == "the report server answered 409",
+            "posted once only (" + err + ")");
     }
 
     static int Main(string[] args)
@@ -614,9 +744,9 @@ static class TestReport
         Directory.CreateDirectory(root);
         noHangs = Path.Combine(Dir("nohangs"), "hangs");
         GameWatch.HangDirOverride = noHangs;
-        var tests = new Action[] { RepeatedErrorsAreGroupedAndExplained, VersionMismatchSaveSafetyAndConnection, BridgeThatNeverCameUpIsNamed,LeftoverCoopSaveIsNotCritical, CrashesAreExplainedWithTheModStep,
+        var tests = new Action[] { RepeatedErrorsAreGroupedAndExplained, VersionMismatchSaveSafetyAndConnection, PartnerLogsAreInTheReport, BridgeThatNeverCameUpIsNamed,LeftoverCoopSaveIsNotCritical, CrashesAreExplainedWithTheModStep,
                                    TheCrashedRunIsTheOneExplained, MissingLogsAndQuietRuns, SensitiveDataIsFiltered, ReportPackageAndDuplicates,
-                                   PerformanceIsBounded, FrozenGameGetsAHangDump, GameWatchCatchesAFreeze, StallWhileTheGameStarts, PeerFreezeLoadAndPeerName, PeerFreezeWithSeveralPlayers, OwnGameIsTheOneFromItsInstall, CrashCopyIsNotTheGame, FullReportIsStored };
+                                   PerformanceIsBounded, FrozenGameGetsAHangNote, GameWatchCatchesAFreeze, StallWhileTheGameStarts, SlowDiskIsNamed, PeerFreezeLoadAndPeerName, PeerFreezeWithSeveralPlayers, OwnGameIsTheOneFromItsInstall, CrashCopyIsNotTheGame, FullReportIsStored };
         foreach (var t in tests)
         {
             try { t(); }

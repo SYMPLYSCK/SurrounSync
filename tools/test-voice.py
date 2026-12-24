@@ -13,7 +13,7 @@ work = tempfile.mkdtemp(prefix="test-voice-")
 try:
     stub = os.path.join(work, "ReportTarget.cs")
     with open(stub, "w") as f:
-        f.write('namespace SurrounSyncShared { static class ReportTarget { public const string Webhook = ""; } }\n')
+        f.write('namespace SurrounSyncShared { static class ReportTarget { public const string Store = ""; } }\n')
     exe = os.path.join(work, "test-voice.exe")
     cmd = [CSC, "/nologo", "/platform:x64", "/target:exe", "/main:TestVoice", "/out:" + exe,
            "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:Microsoft.VisualBasic.dll",

@@ -725,6 +725,9 @@ def weapon_slots_get_their_stats():
           "the repair of 2 stat-less guns updates both their slots")
     L.execute('SLOT_THERE = false; UPDATED = {}; jig.add_item(COMP, "/Game/I.DA_Gun", 1, 0, 0); OK = pcall(jig.flush_ui)')
     check(L.eval('OK') is True and L.eval('#UPDATED') == 0, "no slot for the item (no window): nothing to update, no error")
+    L.execute("PATHS = {}; CT = jig.item_counts(COMP, PATHS); TOT = 0; for _, h in ipairs(jig.contents_of(COMP)) do TOT = TOT + h.count end")
+    check(L.eval('CT["/Game/I.DA_Gun"]') == L.eval("TOT") and L.eval("TOT") >= 3 and L.eval("PATHS[77]") == "/Game/I.DA_Gun",
+          "item counts (asset and count only) match the full contents; the asset's path kept (%s)" % L.eval('CT["/Game/I.DA_Gun"]'))
 
 
 FAKES = r"""
@@ -2364,6 +2367,8 @@ def zombie_copies_take_the_hosts_look():
             mesh.SetSkinnedAssetAndUpdate = function(self, m) mesh.asset = m end
             mesh.GetMaterial = function() return mesh.mat end
             mesh.SetMaterial = function(self, i, m) mesh.mat = m end
+            mesh.RelativeScale3D, mesh.scaled = { X = 1.0, Y = 1.0, Z = 1.0 }, 0
+            mesh.SetRelativeScale3D = function(self, v) mesh.RelativeScale3D = v; mesh.scaled = mesh.scaled + 1 end
             z = obj({ Mesh = mesh, DamageComponent = {}, called = {},
                       GetFName = function() return { ToString = function() return "Z_" .. tostring(z) end } end,
                       GetClass = function() return cls(cname or "BP_Zombie_Roamer_C") end,
@@ -2447,6 +2452,23 @@ def zombie_copies_take_the_hosts_look():
     L.execute('zombies._look.sync(3, MCOPY, E, { arch = 0, bones = 0, eyes = 1 }); '
               'P = zombie(); P.Event_BloodMoon = M.Event_BloodMoon; zombies._look.sync(4, { z = P, fam = "zombie" }, E, { arch = 0, bones = 0, eyes = 1 })')
     check(L.eval('#MOONS') == 2, "no blood moon call on copies that never had one")
+    # Game build 27632406: each zombie rolls its own width and height when its mesh loads (RandomScale 0.9-1.15).
+    # The host's size comes after the X line's four numbers (an older guest reads only those); the copy takes it.
+    L.execute('XL = {}; zombies._test.zr.v.parse("\\nX 5 0 0 0 1.100 0.950\\nX 6 3 0 1", {}, {}, {}, XL, {}, {})')
+    check(L.eval('XL[5].sw') == 1.1 and L.eval('XL[5].sh') == 0.95 and L.eval('XL[5].arch') == 0,
+          "the host zombie's size is read from its X line")
+    check(L.eval('XL[6].arch') == 3 and L.eval('XL[6].sw') is None, "an X line without one (an older host) still reads")
+    L.execute('SZ = zombie(); SZ.Mesh.RelativeScale3D = { X = 0.93, Y = 0.93, Z = 1.12 }; SCOPY = { z = SZ, fam = "zombie" }; '
+              'zombies._look.sync(7, SCOPY, E, XL[5])')
+    check(L.eval('SZ.Mesh.RelativeScale3D.X') == 1.1 and L.eval('SZ.Mesh.RelativeScale3D.Y') == 1.1
+          and L.eval('SZ.Mesh.RelativeScale3D.Z') == 0.95, "the copy takes the host zombie's size, not its own roll")
+    L.execute('zombies._look.sync(7, SCOPY, E, XL[5])')
+    check(L.eval('SZ.Mesh.scaled') == 1, "a copy already that size is left alone")
+    L.execute('OZ = zombie(); OZ.Mesh.RelativeScale3D = { X = 0.93, Y = 0.93, Z = 1.12 }; '
+              'zombies._look.sync(8, { z = OZ, fam = "zombie" }, E, XL[6]); '
+              'zombies._look.sync(9, { z = OZ, fam = "zombie" }, E, { arch = 0, bones = 0, eyes = 0, sw = 0, sh = 0 })')
+    check(L.eval('OZ.Mesh.scaled') == 0 and L.eval('OZ.Mesh.RelativeScale3D.X') == 0.93,
+          "no size from the host (or a nonsense one): the copy keeps its own")
 
 
 def copy_deaths_and_removals_wait_for_the_animation_gate():
@@ -2872,9 +2894,13 @@ def copy_radiation_is_taken_back():
     print("copy_radiation_is_taken_back")
     L = lua()
     L.execute(FAKES + r"""
-        RC = obj({ CurrentRadiation = 80, refreshed = 0 })
-        RC.DecreaseRadiation = function(self, n) self.refreshed = self.refreshed + 1; self.CurrentRadiation = self.CurrentRadiation - n end
-        PLAYER = obj({ GetComponentByClass = function() return RC end })
+        RC = obj({ CurrentRadiation = 80, MaxRadiation = 100, refreshed = 0, decreased = 0 })
+        RC.DecreaseRadiation = function(self, n) self.decreased = self.decreased + 1; self.CurrentRadiation = self.CurrentRadiation - n end
+        PLAYER = obj({ GetComponentByClass = function() return RC end,
+                       SendRadiationToClient = function(self, v) RC.refreshed = RC.refreshed + 1; RC.hud = v end })
+        RC.GetOwner = function() return PLAYER end
+        VOL = {}
+        RC.Geiger = obj({ SetVolumeMultiplier = function(self, v) VOL[#VOL + 1] = v end })
         package.loaded["mirror.game"] = { player = function() return PLAYER end, world = function() return nil end,
                                           on_widgets_cleared = function() end, on_world_reset = function() end, keybind = function() end }
         package.loaded["mirror.ghost"] = { get = function() return nil end, is = function() return false end }
@@ -2886,6 +2912,10 @@ def copy_radiation_is_taken_back():
     """)
     L.execute("RC.CurrentRadiation = 60; zombies._rad.take_back(20)")
     check(L.eval("RC.CurrentRadiation") == 80 and L.eval("RC.refreshed") == 1, "a copy's blast that already landed is undone")
+    # Game build 27632406: DecreaseRadiation(0) would re-arm its 15 / 5 warnings (the host's real blast warned again);
+    # the HUD and the Geiger are set as it did instead.
+    check(L.eval("RC.decreased") == 0 and L.eval("RC.hud") == 80 and L.eval("#VOL") == 1 and abs(L.eval("VOL[1]") - 0.2) < 1e-9,
+          "the HUD and the Geiger show the value given back, without DecreaseRadiation")
     L.execute("zombies._rad.watch(0.1); zombies._rad.take_back(20)")
     check(L.eval("RC.CurrentRadiation") == 80 and L.eval("RC.refreshed") == 1, "nothing is given back when the block worked")
     L.execute("RC.CurrentRadiation = 50; zombies._rad.take_back(5)")
@@ -4201,6 +4231,83 @@ def fast_fire_asks_little_per_shot():
           "a hook's time is listed per frame and kept out of the mod's own frame time (%s)" % rep[:160])
 
 
+def own_lasers_run_once_a_frame_and_check_lit_ones_first():
+    # report 2026-12-02: a host with 2 guests at 23 fps, f.aim 14 ms a frame. The player's own lasers were scanned by
+    # every guest's copy of fire.lua, and each scan asked every laser in the world for its gun, the gun's holder and its
+    # socket (4-5 engine calls each) - also while not aiming, when only a lit laser has anything to be done.
+    print("own_lasers_run_once_a_frame_and_check_lit_ones_first")
+    d = tempfile.mkdtemp(prefix="mirror_lasers_")
+    os.makedirs(os.path.join(d, "SurrounDead"))
+    try:
+        L = lua()
+        L.execute(FAKES + PEERS_FAKES, d)
+        L.execute(r"""
+            package.loaded["mirror.log"] = setmetatable({}, { __index = function() return function() end end })
+            package.loaded["mirror.crumb"] = { at = function() end, current = function() return nil end, taken = function() return 0 end,
+                                               leave = function() end }
+            PLAYER = obj({})
+            package.loaded["mirror.game"] = { player = function() return PLAYER end, controller = function() return nil end,
+                on_world_reset = function() end, player_hook = function() end }
+            package.preload["mirror.ghost"] = function() return { get = function() return nil end } end
+            package.preload["mirror.look"] = function() return { components = function() return {} end, in_hand = function() return false end } end
+            package.preload["mirror.audio"] = function() return { attenuation_for = function() return nil end } end
+            package.preload["mirror.events"] = function() return { new = function() return { send = function() end, pump = function() end } end } end
+            util = require("mirror.util")
+            util.cdo = function() return { K2_ClearAndInvalidateTimerHandle = function() end } end
+            ASKED, LIT_ASKED, LIT_ON = 0, 0, 0
+            local function gun(holder, socket)
+                local g = obj({ holder = holder })
+                g.GetAttachParentActor = function(self) ASKED = ASKED + 1; return self.holder end
+                g.K2_GetRootComponent = function() ASKED = ASKED + 1
+                    return { AttachSocketName = { ToString = function() return socket end } } end
+                return g
+            end
+            local function laser(g)
+                local l = obj({ lit = false, LaserTimer = {} })
+                l.NS_LaserSight = { IsActive = function() LIT_ASKED = LIT_ASKED + 1; return l.lit end,
+                                    Activate = function() l.lit = true; LIT_ON = LIT_ON + 1 end, Deactivate = function() l.lit = false end }
+                l.PointLight = { SetIntensity = function() end }
+                l.GetAttachParentActor = function() ASKED = ASKED + 1; return g end
+                l.GetOwner = function() ASKED = ASKED + 1; return g end
+                l.LaserEndPoint = function() end
+                return l
+            end
+            HAND = laser(gun(PLAYER, "hand_r"))
+            local world = { HAND }
+            for i = 1, 40 do world[#world + 1] = laser(gun(obj({}), "weapon_back")) end
+            util.instances = function(cls) return cls == "BP_SmallTacticalLaserSightLocalAttachment_C" and world or {} end
+            local cfg = { fix_stuck_lasers = true, lasers_follow_aim = true, ghost = { mirror_fire = false } }
+            FIRES = { require("mirror.fire") }
+            for i = 2, 3 do FIRES[i] = peers._new_instance("to" .. i, "host").require("mirror.fire") end
+            for _, f in ipairs(FIRES) do f.init(cfg, "host") end
+            function run(secs, which)
+                for _ = 1, math.floor(secs / 0.05 + 0.5) do
+                    util.new_frame()
+                    for i, f in ipairs(FIRES) do if not which or which[i] then f.tick(0.05) end end
+                end
+            end
+        """)
+        check(L.eval('FIRES[2] ~= FIRES[1] and FIRES[3] ~= FIRES[2]'), "(setup) the host's two guest copies have their own fire.lua")
+        L.execute('run(10)')
+        check(L.eval('ASKED') == 0, "10 s not aiming, every laser off: no laser is asked for its gun, holder or socket (%d)" % L.eval('ASKED'))
+        check(L.eval('LIT_ASKED') <= 2 * 41 * 21,
+              "...only whether it is lit, by one copy: about 2 x 41 lasers twice a second (%d, 3 copies would be %d)"
+              % (L.eval('LIT_ASKED'), 3 * 2 * 41 * 20))
+        L.execute('PLAYER["IsADS?"] = true; run(0.2)')
+        check(L.eval('HAND.lit') is True and L.eval('LIT_ON') == 1, "aiming lights the laser in hand, once (%d)" % L.eval('LIT_ON'))
+        L.execute('PLAYER["IsADS?"] = false; run(0.2)')
+        check(L.eval('HAND.lit') is False, "letting go switches it off")
+        L.execute('HAND.lit = true; run(0.6)')
+        check(L.eval('HAND.lit') is False, "a laser in hand left lit while not aiming goes off within half a second")
+        # the copy that runs them stops (its guest left): another takes over
+        L.execute('PLAYER["IsADS?"] = true; run(0.3, { false, true, true })')
+        check(L.eval('HAND.lit') is True, "the running copy stopped: another copy lights the laser when aiming")
+        L.execute('PLAYER["IsADS?"] = false; run(0.3, { false, true, true })')
+        check(L.eval('HAND.lit') is False, "...and switches it off again")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def perf_run_puts_the_outer_step_back():
     # audit N30: after fire.tick's sub-timers the crash step stayed "f.hurts" for the rest of fire.tick
     print("perf_run_puts_the_outer_step_back")
@@ -5314,16 +5421,19 @@ def the_other_players_radiation_and_eating_stay_theirs():
         ghost._set_for_test(G)
         ghost.check(0.016)
     """)
-    check(L.eval('STOPS') == 0 and L.eval('CLEARS') == 0 and L.eval('COMP.CurrentRadiation') == 100,
-          "a ghost with no radiation is left alone")
-    L.execute('COMP.CurrentRadiation = 97.5; COMP.Geiger = geiger(); GEIGER1 = COMP.Geiger; ghost.check(0.016)')
+    check(L.eval('STOPS') == 0 and L.eval('CLEARS') == 0, "a ghost with no radiation is left alone")
+    # Game build 27632406: DecreaseRadiation warns on this screen under 15 and 5, whoever's component it is: the
+    # ghost's full is far above anything one hit takes.
+    check(L.eval('COMP.MaxRadiation') == 10000 and L.eval('COMP.CurrentRadiation') == 10000,
+          "the ghost's radiation is made 10000 of 10000, out of reach of the game's warnings")
+    L.execute('COMP.CurrentRadiation = 9997.5; COMP.Geiger = geiger(); GEIGER1 = COMP.Geiger; ghost.check(0.016)')
     check(L.eval('STOPS') == 1 and L.eval('DESTROYED') == 1, "the Geiger a zombie's radiation started on the ghost is stopped")
-    check(L.eval('COMP.CurrentRadiation') == 100 and L.eval('CLEARS') == 1,
+    check(L.eval('COMP.CurrentRadiation') == 10000 and L.eval('CLEARS') == 1,
           "the ghost's radiation is put back to full and its timers cleared (%s)" % L.eval('COMP.CurrentRadiation'))
     L.execute('ghost.check(0.016); ghost.check(0.016)')
     check(L.eval('STOPS') == 1 and L.eval('CLEARS') == 1, "a stopped Geiger isn't stopped again every frame")
     L.execute('COMP.Geiger = geiger(); ghost.check(0.016)')
-    check(L.eval('STOPS') == 2 and L.eval('COMP.CurrentRadiation') == 100,
+    check(L.eval('STOPS') == 2 and L.eval('COMP.CurrentRadiation') == 10000,
           "a Geiger alone (radiation already full) is stopped too")
     check(L.eval('LOOKUPS') == 1, "the component is looked up once per ghost, not every frame (%s)" % L.eval('LOOKUPS'))
     L.execute('G2 = obj({ GetComponentByClass = function(_, c) LOOKUPS = LOOKUPS + 1; return nil end,'
@@ -6903,6 +7013,61 @@ def police_shutter_and_hangar_gates_open_on_both_games():
     check(L.eval('SIREN.Playing') is False and L.eval('FADES') == 2, "...and stops when it stops there")
     L.execute('PUT = nil; SIREN.Playing = true; for i = 1, 30 do doors.tick(0.3) end')
     check("BP_Siren_C@10,20,0" in (L.eval('PUT') or ""), "a siren set off here sounds on the other game")
+
+
+def garage_and_bunker_garage_doors_open_on_both_games():
+    # Game build 27632406 added Buildable_GarageDoor2 and BP_BunkerGarageDoors; Buildable_GarageDoor was never synced.
+    print("garage_and_bunker_garage_doors_open_on_both_games")
+    L = lua()
+    L.execute(FAKES + r"""
+        GHOST = obj({})
+        package.loaded["mirror.ghost"] = { get = function() return GHOST end }
+        BLOB = nil
+        package.loaded["mirror.link"].get_blob = function(n) if n ~= "doors" then return nil end local b = BLOB; BLOB = nil; return b end
+        PUT = nil
+        package.loaded["mirror.link"].put_blob = function(n, s) if n == "doors" then PUT = s end end
+        util = require("mirror.util")
+        function door(c, props)
+            local d = obj(props)
+            d.GetClass = function() return cls(c) end
+            d.K2_GetActorLocation = function() return { X = 100, Y = 200, Z = 0 } end
+            d.GetFullName = function() return c .. " /Game/L.L:P." .. c .. "_1" end
+            return d
+        end
+        -- as decompiled: OnInteractBuildable moves the door (Opened? at the montage's end, here at once) only while
+        -- PoweredOn?, else it shows "no power" on this screen
+        NOPOWER = 0
+        function garage(c, powered)
+            local g = door(c, { ["Opened?"] = false, ["PoweredOn?"] = powered })
+            g.OnInteractBuildable = function(self, by)
+                if not self["PoweredOn?"] then NOPOWER = NOPOWER + 1; return end
+                self["Opened?"] = not self["Opened?"]; self.by = by
+            end
+            return g
+        end
+        G1, G2 = garage("Buildable_GarageDoor_C", true), garage("Buildable_GarageDoor2_C", false)
+        -- CallInteractOnObject plays the timeline, or reverses it when Open? (set by each update, here at once)
+        BUNKER = door("BP_BunkerGarageDoors_C", { ["Open?"] = false })
+        BUNKER.CallInteractOnObject = function(self) self["Open?"] = not self["Open?"] end
+        local BY = { Buildable_GarageDoor_C = G1, Buildable_GarageDoor2_C = G2, BP_BunkerGarageDoors_C = BUNKER }
+        util.instances = function(c) if BY[c] then return { BY[c] }, true end return {}, true end
+        doors = require("mirror.doors")
+        doors.init({}, "guest", { in_world = function() return true end })
+        for i = 1, 40 do doors.tick(0.3) end
+    """)
+    L.execute('BLOB = "Buildable_GarageDoor_C@10,20,0 1 1 -1 0\\nBuildable_GarageDoor2_C@10,20,0 1 1 -1 0\\n'
+              'BP_BunkerGarageDoors_C@10,20,0 1 1 -1 0"; doors.tick(0.3)')
+    check(L.eval('G1["Opened?"]') is True and L.eval('G1.by == GHOST'), "the other player opened their garage door: opened here")
+    check(L.eval('G2["Opened?"]') is True and L.eval('NOPOWER') == 0 and L.eval('G2["PoweredOn?"]') is False,
+          "one without power here opens too, with no 'no power' note, and stays unpowered")
+    check(L.eval('BUNKER["Open?"]') is True, "the bunker's garage doors open here too")
+    L.execute('BLOB = "Buildable_GarageDoor_C@10,20,0 2 0 -1 0\\nBuildable_GarageDoor2_C@10,20,0 2 0 -1 0\\n'
+              'BP_BunkerGarageDoors_C@10,20,0 2 0 -1 0"; for i = 1, 30 do doors.tick(0.3) end')
+    check(L.eval('G1["Opened?"]') is False and L.eval('G2["Opened?"]') is False and L.eval('BUNKER["Open?"]') is False,
+          "...and shut again by them: shut here")
+    L.execute('PUT = nil; G2["Opened?"] = true; BUNKER["Open?"] = true; for i = 1, 30 do doors.tick(0.3) end')
+    put = L.eval('PUT') or ""
+    check("Buildable_GarageDoor2_C@10,20,0" in put and "BP_BunkerGarageDoors_C@10,20,0" in put, "opened here: told to the other game (%r)" % put)
 
 
 def keycard_doors_open_on_both_games():
@@ -9069,6 +9234,92 @@ def a_new_ghost_leaves_no_name_tag_behind():
     check(L.eval('#CALLS') == 0, "no ghost left (a world reset freed it): the old tag isn't touched")
 
 
+def the_name_tag_has_a_health_bar_and_nothing_else():
+    # user 2026-12-23 (kit screenshot of "47/100 HP, INFECTED, RADIATION" under the name): "I don't like the status
+    # under the names only add a minimal health indicator and that's it"
+    print("the_name_tag_has_a_health_bar_and_nothing_else")
+
+    def side(umg=True):
+        L = lua()
+        L.execute(FAKES + r"""
+            local umg = ...
+            MADE, HP = {}, nil
+            local function widget(c)
+                local w = obj({ cls = c, kids = {}, calls = {} })
+                setmetatable(w, { __index = function(o, k) return function(self, ...)
+                    local a = { ... }
+                    o.calls[#o.calls + 1] = k
+                    if k == "SetVisibility" then o.vis = a[1]
+                    elseif k == "SetPercent" then o.pct = a[1]
+                    elseif k == "SetFillColorAndOpacity" then o.fill = a[1]
+                    elseif k == "SetText" then o.text = a[1]
+                    elseif k == "SetWidthOverride" then o.w = a[1] elseif k == "SetHeightOverride" then o.h = a[1]
+                    elseif k == "SetContent" then o.kids[1] = a[1]
+                    elseif k == "AddChildToVerticalBox" then o.kids[#o.kids + 1] = a[1]; return widget("VerticalBoxSlot")
+                    elseif k == "AddComponentByClass" then return widget("WidgetComponent") end
+                end end })
+                MADE[#MADE + 1] = w
+                return w
+            end
+            local CLASSES = { TextBlock = true, WidgetComponent = true, VerticalBox = umg, SizeBox = umg, ProgressBar = umg }
+            StaticFindObject = function(p)
+                local c = p:match("^/Script/UMG%.(%w+)$")
+                if c then return CLASSES[c] and obj({ name = c }) or nil end
+                if p:find("Default__WidgetBlueprintLibrary", 1, true) then
+                    return obj({ Create = function() return obj({ WidgetTree = {} }) end })
+                end
+                return obj({})
+            end
+            StaticConstructObject = function(c) return widget(c.name) end
+            FText = function(s) return s end
+            GHOST = widget("Ghost")
+            package.loaded["mirror.game"] = { controller = function() return obj({}) end, on_world_reset = function() end,
+                player = function() return obj({ K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 0 } end }) end }
+            package.loaded["mirror.ghost"] = { get = function() return GHOST end, generation = function() return 1 end,
+                on_destroy = function() end }
+            package.loaded["mirror.link"].peer_name = function() return "Rae" end
+            package.loaded["mirror.netq"] = { tag = function(n) return n .. " · 30 ms", { R = 1, G = 1, B = 1, A = 1 } end }
+            package.loaded["mirror.voice"] = { talking = function() return 0, false end }
+            package.loaded["mirror.mysettings"] = { on = function() return true end }
+            package.loaded["mirror.treat"] = { health = function() return HP end, menu_up = function() return MENU end }
+            nametag = require("mirror.nametag")
+            nametag.init({})
+            function of(c) local out = {}; for _, w in ipairs(MADE) do if w.cls == c then out[#out + 1] = w end end; return out end
+            function tick() nametag.tick(1.0) end
+        """, umg)
+        return L
+
+    L = side()
+    L.execute("tick()")
+    check(L.eval('#of("VerticalBox")') == 1 and L.eval('of("VerticalBox")[1].kids[1] == of("TextBlock")[1]')
+          and L.eval('of("VerticalBox")[1].kids[2] == of("SizeBox")[1]') and L.eval('of("SizeBox")[1].kids[1] == of("ProgressBar")[1]'),
+          "the tag: their name, and under it a bar")
+    check(L.eval('of("SizeBox")[1].w') == 64 and L.eval('of("SizeBox")[1].h') == 5, "a thin bar: 64 x 5")
+    check(L.eval('of("SizeBox")[1].vis') == 1, "no health known yet (an older version): no bar")
+    L.execute("HP = 0.73; tick()")
+    bar = 'of("ProgressBar")[1]'
+    check(L.eval('of("SizeBox")[1].vis') == 3 and abs(L.eval(bar + '.pct') - 0.74) < 1e-9 and L.eval(bar + '.fill.G') > 0.8,
+          "their health: the bar shows it, green (%s)" % L.eval(bar + '.pct'))
+    check(L.eval('of("TextBlock")[1].text') == "Rae · 30 ms", "the text is only their name and ping (%s)" % L.eval('of("TextBlock")[1].text'))
+    L.execute("HP = 0.45; tick()")
+    check(L.eval(bar + '.fill.R') > 0.9 and 0.6 < L.eval(bar + '.fill.G') < 0.8, "under 60 %: yellow")
+    L.execute("HP = 0.2; tick()")
+    check(L.eval(bar + '.fill.R') > 0.85 and L.eval(bar + '.fill.G') < 0.2, "under 30 %: red")
+    L.execute("N = #" + bar + ".calls; HP = 0.205; tick(); tick()")
+    check(L.eval("#" + bar + ".calls") == L.eval("N"), "the same health again (in 2 % steps): nothing set again")
+    comp = 'of("WidgetComponent")[1]'
+    L.execute("MENU = true; nametag.tick(0.01)")
+    check(L.eval(comp + ".vis") is False, "my treat menu up for them: their tag hidden at once (not at the next half-second check)")
+    L.execute("MENU = false; tick()")
+    check(L.eval(comp + ".vis") is True, "the menu gone: the tag back")
+    L.execute("HP = nil; tick()")
+    check(L.eval('of("SizeBox")[1].vis') == 1, "health no longer known (they died, went quiet): the bar goes")
+    L = side(umg=False)
+    L.execute("HP = 0.5; tick(); tick()")
+    check(L.eval('#of("TextBlock")') == 1 and L.eval('of("TextBlock")[1].text') == "Rae · 30 ms",
+          "UMG can't make the bar: the name tag as before, without it")
+
+
 def the_message_of_the_day_shows_once_in_a_world_and_on_the_main_menu():
     """user 2026-10-30 'a message of the day that I can send whenever': the bridge's mirror_motd.txt shows once per
     message as a card in a world (not again after a restart) and as a banner at the main menu while the menu is up."""
@@ -9756,6 +10007,77 @@ def corpse_loot_reaches_every_player():
     check(H.eval("count(GUN)") == 0 and G1.eval("count(GUN)") == 0, "guest 2's take reaches the host and guest 1")
     step(16)
     check(G2.eval("count(GUN)") == 0 and G1.eval("count(GUN)") == 0, "and stays taken")
+
+
+def a_guests_crossbow_bolt_in_a_zombie_reaches_the_host():
+    """Game build 27632406: a bolt that hits a living AI goes into its inventory (BP_ProjectileArrow
+    TryAddToInventory -> AddNewItemSomewhere, no JigMP_OnItemAdded). A guest's bolt was only in the copy, and the
+    host's death list took it out: the bolt was gone."""
+    print("a_guests_crossbow_bolt_in_a_zombie_reaches_the_host")
+    SETUP = r"""
+        BOLT = "/Game/Inventory/Items/DataAssets/Attachments/Ammo/DA_BoltAmmo.DA_BoltAmmo"
+        ARROW = "/Game/Inventory/Items/Other/ItemProjectiles/BP_ProjectileArrow.BP_ProjectileArrow_C:TryAddToInventory"
+        ADDS = 0
+        package.loaded["mirror.jig"].add_item = function(c, da, n)
+            ADDS = ADDS + 1; UIDS = UIDS + 1; STOCK[#STOCK + 1] = { uid = "a" .. UIDS, da = da, count = n }; return "a" .. UIDS end
+        function arrow_hit(z) for fn in pairs(HOOKS[ARROW] or {}) do fn(obj({}), { get = function() return z end }) end end
+    """
+    H = lua()
+    H.execute(CORPSE_FAKES + SETUP + r"""
+        STOCK = { { uid = "h1", da = AMMO, count = 3 } }
+        main = require("mirror.corpses")
+        main.init({}, ROLE, zfake(7), SESSION)
+        ALL = { main }
+        function tick() T = T + 0.3; main.tick(0.3) end
+    """, "host")
+    G = lua()
+    G.execute(CORPSE_FAKES + SETUP + r"""
+        STOCK = {}
+        ZF = zfake(7)
+        corpses = require("mirror.corpses")
+        corpses.init({}, "guest", ZF, SESSION)
+        function tick() T = T + 0.3; if DEAD then ZF._copy.dead_at = ZF._copy.dead_at or T end; corpses.tick(0.3) end
+    """, "guest", 7)
+
+    def step(n=1):
+        for _ in range(n):
+            H.execute("tick()")
+            for k, v in list(H.eval("blobs_out").items()): G.eval("blobs_in")[k] = v
+            G.execute("tick()")
+            for k, v in list(G.eval("blobs_out").items()): H.eval("blobs_in")[k] = v
+
+    step(4)
+    check(H.eval("HOOKS[ARROW]") is None, "the host's own bolts stay the game's (no hook there)")
+    # The copy is the host's loot (3 ammo, preset) and a bolt the game added; the hook may run before or after it.
+    G.execute("STOCK = { { uid = 'g1', da = AMMO, count = 3 } }; arrow_hit(TR); STOCK[2] = { uid = 'b1', da = BOLT, count = 1 }")
+    step(2)
+    check(H.eval("count(BOLT)") == 1 and H.eval("ADDS") == 1, "a guest's bolt in a living zombie's copy is put into the host's zombie")
+    # Two more bolts stack onto it in one frame (one stack, the same uid): two, not the whole stack again.
+    G.execute("STOCK[2].count = 3; arrow_hit(TR); arrow_hit(TR)")
+    step(2)
+    check(H.eval("count(BOLT)") == 3 and H.eval("ADDS") == 2, "bolts stacked onto it reach the host once, as many as were added (%d)" % H.eval("count(BOLT)"))
+    # A bolt that didn't fit (the game dropped it as a pickup) changes nothing here: nothing is sent.
+    G.execute("arrow_hit(TR)")
+    step(2)
+    check(H.eval("count(BOLT)") == 3 and H.eval("ADDS") == 2, "a hit that added no bolt sends nothing")
+    # A move of the bolt stack inside the body fires the game's item-added event: no put-in of its own.
+    G.execute("for fn in pairs(HOOKS[MASTER .. ':JigMP_OnItemAdded'] or {}) do fn({ get = function() return TR end }, { get = function() return 'b1' end }) end")
+    step(2)
+    check(H.eval("count(BOLT)") == 3, "moving the bolts inside the body sends no copy of them (%d)" % H.eval("count(BOLT)"))
+    # It dies: the host's death list holds the bolts, and the guest's corpse keeps them.
+    H.execute("DEAD = true"); G.execute("DEAD = true")
+    step(8)
+    check(G.eval("count(BOLT)") == 3 and G.eval("count(AMMO)") == 3 and G.eval("APPLIED") >= 1,
+          "the guest's corpse still holds its bolts after the host's death list (%d)" % G.eval("count(BOLT)"))
+    # A copy the host sent no list for: no count to go by, nothing is sent (its own roll could hold bolts).
+    G2 = lua()
+    G2.execute(CORPSE_FAKES + SETUP + r"""
+        STOCK = { { uid = 'b1', da = BOLT, count = 1 } }
+        corpses = require("mirror.corpses")
+        corpses.init({}, "guest", zfake(7), SESSION)
+        corpses.tick(0.3); arrow_hit(TR); corpses.tick(0.3)
+    """, "guest", 7)
+    check("bolt" not in (G2.eval("blobs_out.zloot") or ""), "a copy without the host's list sends no bolt")
 
 
 def a_corpse_put_in_is_sent_again_after_the_item_left_and_marks_dont_pile_up():
@@ -11214,6 +11536,622 @@ def the_hang_glider_is_made_at_the_workbench():
     check(3 <= asks <= 12, "no pak: asked %d times in 10 min (5 s doubling up to 2 min), not every 10 s check" % asks)
     L.execute("WORLD = nil; QUEUED = {}; gi._reset(); run(30)")
     check(L.eval("#QUEUED") == 0, "no world yet (main menu): nothing asked")
+    # report 2026-12-21: a load that arrived just after a check was kept only at the next one 10 s later; a join's
+    # world load in that gap collected it, it was loaded again on arrival and the guest crashed (2 of 2 times)
+    L.execute("""
+        WORLD = obj({}); gi._reset(); table_rows(); GI = obj({ ReferencedObjects = arr({}) })
+        LOADED[ITEM:GetFullName():match(' (.+)$')] = false; MESH_IN = false; QUEUED = {}
+        run(3)
+        arrive(); run(0.5)
+    """)
+    check(L.eval("GI.ReferencedObjects:GetArrayNum()") == 2,
+          "a load that arrives between two checks is kept from the GC in the next tick (%d kept)"
+          % L.eval("GI.ReferencedObjects:GetArrayNum()"))
+
+
+def the_double_drum_goes_on_the_gun_list_only_once_kept():
+    # report 2026-12-21: a guest crashed in armory's tick right after a join, when the Double Drum had gone on the
+    # Colonel's Revenge mag list but was not kept by the game instance yet (suspected: freed by the load's GC)
+    print("the_double_drum_goes_on_the_gun_list_only_once_kept")
+    L = lua()
+    L.execute(FAKES + r"""
+        NOW = 0; os.clock = function() return NOW end
+        function arr(items)
+            local a = { n = #items, items = items }
+            return setmetatable({}, { __index = function(_, k)
+                    if k == "GetArrayNum" then return function() return a.n end end
+                    return a.items[k] end,
+                __newindex = function(_, k, v) a.items[k] = v; if k > a.n then a.n = k end end })
+        end
+        DRUM2 = "/Game/Mods/SurrounSyncArmory/DA_CRDoubleDrumMag.DA_CRDoubleDrumMag"
+        MAG_LIST = "/Game/Inventory/Widgets/Firearms/Named/SC_ColonelsRevenge.SC_ColonelsRevenge_C:WidgetTree.MagContainer"
+        ITEM = obj({ GetFullName = function() return "JigsawItem_DataAsset_C " .. DRUM2 end })
+        TPL = obj({ OnlySupportTheseItems = arr({}) })
+        HAS_ITEM, GI = false, nil
+        package.loaded["mirror.jig"] = { full_path = function(o) return o and o:GetFullName():match("^%S+ (.+)$") end,
+                                         count_of_item = function() return 0 end }
+        util = require("mirror.util")
+        util.find = function(p)
+            if p == DRUM2 then return HAS_ITEM and ITEM or nil end
+            if p == MAG_LIST then return TPL end
+            return nil
+        end
+        util.instances = function() return {} end
+        WALKS = 0
+        FindFirstOf = function(c) WALKS = WALKS + 1; return c == "SD_GameInstance_C" and GI or nil end
+        FindAllOf = function() return {} end
+        TICKS = {}
+        package.loaded["mirror.game"] = { world = function() return nil end, on_world_reset = function() end,
+                                          on_tick = function(fn) TICKS[#TICKS + 1] = fn end }
+        armory = require("mirror.armory")
+        armory.init({})
+        function run(s) local t = 0; while t < s - 1e-9 do NOW = NOW + 0.1; t = t + 0.1; for _, f in ipairs(TICKS) do f(0.1) end end end
+        function listed() return TPL.OnlySupportTheseItems:GetArrayNum() end
+    """)
+    L.execute("HAS_ITEM = true; run(3)")
+    check(L.eval("listed()") == 0, "the item in memory but nothing keeps it (no game instance): not put on the gun's list")
+    check(L.eval("WALKS") <= 4, "...and the game instance is looked for once a second, not every frame (%d walks in 3 s)"
+          % L.eval("WALKS"))
+    L.execute("GI = obj({ ReferencedObjects = arr({}) }); run(1.0)")
+    check(L.eval("GI.ReferencedObjects:GetArrayNum() == 1 and GI.ReferencedObjects[1] == ITEM"),
+          "a game instance: the item is kept within a second")
+    L.execute("run(1.5)")
+    check(L.eval("listed() == 1 and TPL.OnlySupportTheseItems[1] == ITEM"), "...and only then goes on the gun's list")
+
+
+TREAT_SIDE = FAKES + r"""
+    local peer_name, my_mult = ...
+    NOW = 0; os.clock = function() return NOW end
+    WARNS = {}
+    package.loaded["mirror.log"] = setmetatable({ warn = function(s) WARNS[#WARNS + 1] = s end },
+                                                { __index = function() return function() end end })
+    PHOOK, RESETS, CARDS, KEYS, LATER = {}, {}, {}, {}, {}
+    SENT, INBOX = {}, {}
+    package.loaded["mirror.events"] = evmock { new = function(name)
+        SENT[name], INBOX[name] = SENT[name] or {}, INBOX[name] or {}
+        return { send = function(self, p) table.insert(SENT[name], p) end,
+                 pump = function(self, fn) local q = INBOX[name]; INBOX[name] = {}; for _, p in ipairs(q) do fn(p) end end } end }
+    HERE, YAW, CURSOR, CAR = true, 0, false, nil
+    AT, GHOST_AT, GHOST = { X = 0, Y = 0, Z = 0 }, { X = 150, Y = 0, Z = 0 }, obj({})
+    -- the game as decompiled: IncreaseHealth heals times the healed player's own FirstAidMultiplier (capped);
+    -- CLIENT_RemoveMedicalEffect clears the named effects; PlayUsingItemMontage plays the item's use montage
+    MED = { Health = 100.0, MaxHealth = 100.0, ["Bleed?"] = false, ["HeavyBleed?"] = false, ["BrokenBone?"] = false,
+            ["Infection?"] = false, ["CanTakeDamage?"] = true }
+    MED.IncreaseHealth = function(self, n) self.Health = math.min(self.MaxHealth, self.Health + n * SKILLC.FirstAidMultiplier) end
+    local FLAG = { Bleed = "Bleed?", ["Heavy Bleed"] = "HeavyBleed?", ["Broken Bone"] = "BrokenBone?", Infection = "Infection?" }
+    MED.CLIENT_RemoveMedicalEffect = function(self, names) for _, n in ipairs(names) do if FLAG[n] then self[FLAG[n]] = false end end end
+    REGEN, PLAYING, STOPPED, MOVE, INPUT, CUR = 0, nil, 0, 1, true, nil
+    INVC = obj({})
+    PLAYER = obj({ MedicalComponent = MED, RadiationComponent = { CurrentRadiation = 100.0, MaxRadiation = 100.0 },
+        ["PlayerDead?"] = false, ["Sitting?"] = false, BP_JigComponent = INVC,
+        CharacterMovement = { DisableMovement = function() MOVE = 0 end, SetMovementMode = function(_, m) MOVE = m end },
+        DisableInput = function() INPUT = false end, EnableInput = function() INPUT = true end,
+        PlayAnimMontage = function(_, m) CUR = m; return 1.5 end, StopAnimMontage = function(_, m) CUR = nil; if m then STOPPED = STOPPED + 1 end end,
+        GetCurrentMontage = function() return CUR end, SendHealthToClient = function() end,
+        SetPostProcessHealth = function() end, K2_GetActorLocation = function() return AT end,
+        PlayUsingItemMontage = function(_, da, m) PLAYING = m end,
+        Event_RegenerateHealth = function() REGEN = REGEN + 1 end })
+    XP = 0
+    SKILLC = obj({ FirstAidMultiplier = my_mult, AddXP_FirstAid = function(_, x) XP = XP + x end })
+    SKILLS = "/Game/Blueprints/Components/PassiveSkillsComponent.PassiveSkillsComponent_C"
+    PC = obj({ GetControlRotation = function() return { Yaw = YAW } end,
+               GetComponentByClass = function(_, c) if c == ASSETS[SKILLS] then return SKILLC end end })
+    setmetatable(PC, { __index = function(_, k) if k == "bShowMouseCursor" then return CURSOR end end })
+    -- medical items as their data assets hold them (Jig.ItemType.MedicalConsumable, ItemStats, RemoveMedicalEffects)
+    ASSETS = { [SKILLS] = obj({}) }
+    local function names(l) return { ForEach = function(self, f) for i, n in ipairs(l) do
+        f(i, { get = function() return { ToString = function() return n end } end }) end end } end
+    function med(file, label, heal, removes, price, secs)
+        local p = "/Game/Inventory/Items/DataAssets/Consumables/Medical/" .. file .. "." .. file
+        ASSETS[p] = obj({ ItemType = { TagName = { ToString = function() return "Jig.ItemType.MedicalConsumable" end } },
+            ["CanBeConsumed?"] = true, RemoveMedicalEffects = names(removes), Price = price,
+            name = { ToString = function() return label end },
+            ConsumeMontage = obj({ GetPlayLength = function() return secs * 1.15 end }),
+            FIXED = { { tag = "Jig.ConsumableStat.Medical", max = heal } } })
+        return p
+    end
+    BANDAGE = med("DA_Bandages", "Bandage", 10, { "Bleed" }, 10, 3.0)
+    MEDKIT = med("DA_SmallMedkit", "Small Medkit", 40, { "Bleed", "Heavy Bleed" }, 50, 4.0)
+    INV, UIDS = {}, 0
+    function give(da, n) UIDS = UIDS + 1; INV[#INV + 1] = { uid = "u" .. UIDS, da = da, count = n } end
+    function have(da) local n = 0; for _, h in ipairs(INV) do if h.da == da then n = n + h.count end end; return n end
+    package.loaded["mirror.jig"] = {
+        contents_of = function(c) return c == INVC and INV or {} end,
+        count_of_item = function(c, da) return c == INVC and have(da) or 0 end,
+        take = function(c, uid, n) for i, h in ipairs(INV) do if h.uid == uid then h.count = h.count - n
+            if h.count <= 0 then table.remove(INV, i) end; return true end end; return false end,
+        add_item = function(c, da, n) give(da, n); return "u" .. UIDS end,
+        item_counts = function(c) local o = {}; if c == INVC then for _, h in ipairs(INV) do o[h.da] = (o[h.da] or 0) + h.count end end; return o end,
+        full_path = function(x) return x end,
+        fixed_stats = function(a) return a.FIXED or {} end }
+    StaticFindObject = function() return nil end
+    package.loaded["mirror.game"] = { player = function() return PLAYER end, controller = function() return PC end,
+        key_down = function(k) return KEYS[k] == true end,
+        player_hook = function(n, fn) PHOOK[n] = fn end, on_world_reset = function(f) RESETS[#RESETS + 1] = f end }
+    package.loaded["mirror.ghost"] = { location = function() return GHOST_AT end, get = function() return GHOST end }
+    package.loaded["mirror.link"].peer_name = function() return peer_name end
+    package.loaded["mirror.notify"] = { show = function(t, k, key, a, o) CARDS[key or t] = { t = t, k = k, o = o } end,
+                                        clear = function(key) CARDS[key] = nil end }
+    package.loaded["mirror.animgate"] = { later = function(fn) LATER[#LATER + 1] = fn end }
+    package.loaded["mirror.hostrules"] = { get = function() return true end }
+    package.loaded["mirror.vehicles"] = { my_car = function() return CAR end, my_ride = function() return nil end }
+    -- the treat menu (treatmenu.lua has its own test): what treat.lua opened it with; POINT = the item pointed at
+    TM, POINT, NO_MENU = {}, nil, false
+    package.loaded["mirror.treatmenu"] = {
+        init = function() end,
+        is_open = function(o) return TM.open ~= nil and (o == nil or TM.open.owner == o) end,
+        open = function(o, items, info)
+            if TM.open or NO_MENU then return false end
+            TM.open, TM.opened = { owner = o, items = items, info = info }, (TM.opened or 0) + 1
+            return true
+        end,
+        tick = function(o, info) if TM.open and TM.open.owner == o then if info then TM.open.info = info end; return POINT end end,
+        close = function(o) local m = TM.open; if not m or (o and m.owner ~= o) then return nil end; TM.open = nil; return POINT end,
+        hint = function(o, text, p)
+            if text then if not (TM.hint and TM.hint.owner ~= o) then TM.hint = { owner = o, text = text, p = p } end
+            elseif TM.hint and TM.hint.owner == o then TM.hint = nil end
+        end }
+    util = require("mirror.util")
+    util.find = function(p) return ASSETS[p] end
+    downed = require("mirror.downed")
+    treat = require("mirror.treat")
+    downed.init({}, function() return HERE end, true)
+    treat.init({}, function() return HERE end)
+    function tick(s, n) for i = 1, (n or 1) do NOW = NOW + (s or 0.1); downed.tick(s or 0.1); treat.tick(s or 0.1) end end
+    function hold(secs) KEYS.H = true; tick(0.1, math.floor(secs * 10 + 0.5)) end
+    function wait(secs) KEYS.H = false; tick(0.1, math.floor(secs * 10 + 0.5)) end
+    function sent(ch) return table.concat(SENT[ch] or {}, "|") end
+    function clear() for ch in pairs(SENT) do SENT[ch] = {} end end
+    function card(k) return CARDS[k] and CARDS[k].t or "" end
+    function hint() return TM.hint and TM.hint.text or "" end
+    -- holds H till the menu is up, points at the item named and lets go there (false: it isn't on the menu)
+    function choose(label)
+        KEYS.H = false; tick()
+        KEYS.H = true; tick(0.1, 3)
+        POINT = nil
+        if TM.open then for i, it in ipairs(TM.open.items) do if it.name == label then POINT = i end end end
+        local found = POINT ~= nil
+        tick()
+        KEYS.H = false; tick()
+        POINT = nil
+        return found
+    end
+    -- a tap of H: the best item at once
+    function tap() KEYS.H = false; tick(); KEYS.H = true; tick(); KEYS.H = false; tick() end
+    -- the lethal hit (downed.lua's test): Health <= 0 calls DeathBringer, Used? false = death
+    function HIT()
+        local box = { v = false }
+        MED.Health = 0.0
+        if PHOOK.DeathBringer then
+            PHOOK.DeathBringer({ get = function() return PLAYER end }, { get = function() return box.v end, set = function(_, x) box.v = x end })
+        end
+        if not box.v then PLAYER["PlayerDead?"] = true end
+    end
+"""
+
+
+def a_teammate_can_be_treated_with_a_medical_item():
+    # user 2026-12-23: "Add a feature where players can use medical items on other players too heal them"
+    print("a_teammate_can_be_treated_with_a_medical_item")
+
+    def side(peer, mult=1.0):
+        L = lua()
+        L.execute(TREAT_SIDE, peer, mult)
+        return L
+
+    def send(x, y, only=None):
+        x.execute("OUTQ = {}; for ch, l in pairs(SENT) do for _, p in ipairs(l) do OUTQ[#OUTQ + 1] = { ch, p } end; SENT[ch] = {} end")
+        for i in range(1, x.eval("#OUTQ") + 1):
+            ch, p = x.eval("OUTQ[%d][1]" % i), x.eval("OUTQ[%d][2]" % i)
+            if only is None or ch == only:
+                y.execute("local ch, p = ...; INBOX[ch] = INBOX[ch] or {}; table.insert(INBOX[ch], p)", ch, p)
+
+    def wire(a, b):
+        send(a, b); send(b, a)
+
+    G, R = side("Rae"), side("Gus")
+    G.execute("give(BANDAGE, 2); give(MEDKIT, 1); tick()")
+    # no word from them (an older version, or not yet): nothing offered, no bar
+    G.execute("KEYS.H = true; tick(0.1, 5); KEYS.H = false; tick()")
+    check(G.eval("hint()") == "" and not G.eval("TM.opened") and "P " not in G.eval('sent("treat.live")'),
+          "a player who says nothing about their health is never offered a treatment")
+    check(G.eval("treat.health()") is None, "...and no health bar under their name")
+    # they're hurt: their status reaches me; in reach and in view, a line under the crosshair (no card)
+    R.execute('MED.Health = 60.0; MED["Bleed?"] = true; tick()')
+    check(R.eval('sent("treat.live")') == "S 60 100 b 100", "a hurt player says their health (%s)" % R.eval('sent("treat.live")'))
+    wire(G, R); G.execute("tick()")
+    check(G.eval("hint()") == "[H]  Treat Rae" and not G.eval('CARDS["treat.aim.Rae"]'),
+          "in reach: '[H]  Treat Rae' under the crosshair, no card (%s)" % G.eval("hint()"))
+    check(G.eval("treat.health()") == 0.6, "their name tag's bar shows their health (%s)" % G.eval("treat.health()"))
+    # held: the menu, the best item first, what each does for them, my count and its use time
+    G.execute("KEYS.H = true; tick(0.1, 3)")
+    check(G.eval("TM.open ~= nil") and G.eval("#TM.open.items") == 2, "H held 0.3 s: the treat menu, with what helps them")
+    check(G.eval("TM.open.items[1].name") == "Small Medkit" and G.eval("TM.open.items[1].count") == 1
+          and G.eval("TM.open.items[1].secs") == 4.0 and "+40 health" in G.eval("TM.open.items[1].does")
+          and "stops the bleeding" in G.eval("TM.open.items[1].does"),
+          "the best first: its name, my count, its use time, what it does for them (%s)" % G.eval("TM.open.items[1].does"))
+    check(G.eval("TM.open.items[2].name") == "Bandage" and G.eval("TM.open.items[2].count") == 2, "then the next")
+    check(G.eval("TM.open.info.title") == "RAE" and G.eval("TM.open.info.status") == "60/100 HP, BLEEDING",
+          "pointing at nothing: who and what ails them (%s)" % G.eval("TM.open.info.status"))
+    check(G.eval("#TM.open.info.fx") == 1 and G.eval("TM.open.info.fx[1]") == "bleed" and G.eval("TM.open.info.hp") == "60/100",
+          "...for the icons: what ails them as the game's effects, and their health (%s)" % G.eval("TM.open.info.hp"))
+    G.execute("tick(0.1, 3); KEYS.H = false; tick()")
+    check(G.eval("TM.open") is None and "P " not in G.eval('sent("treat.live")'), "let go in the middle: cancelled, nothing started")
+    G.execute("KEYS.H = true; tick(0.1, 3); GHOST_AT = { X = 320, Y = 0, Z = 0 }; tick()")
+    check(G.eval("TM.open ~= nil"), "the menu up: they may step back a little (3.2 m)")
+    G.execute("GHOST_AT = { X = 500, Y = 0, Z = 0 }; tick()")
+    check(G.eval("TM.open") is None, "...5 m away: the menu goes")
+    G.execute("KEYS.H = false; tick(); GHOST_AT = { X = 400, Y = 0, Z = 0 }; tick()")
+    check(G.eval("hint()") == "", "4 m away: nothing offered")
+    G.execute("GHOST_AT = { X = 150, Y = 0, Z = 0 }; YAW = 90; tick()")
+    check(G.eval("hint()") == "", "not in view: nothing offered")
+    G.execute("YAW = 0; KEYS.LeftControl = true; hold(1.0); KEYS.H = false; KEYS.LeftControl = false; tick()")
+    check("P " not in G.eval('sent("treat.live")') and G.eval("TM.open") is None, "Ctrl+H (the host menu) treats nobody")
+    # a tap: the best item at once, with its use animation and a bar under my crosshair, H not held; they see a bar
+    G.execute("clear(); tap()")
+    check(G.eval('sent("treat.live")').startswith("P 1 " + G.eval("MEDKIT") + " 4.0"),
+          "a tap of H: the best item, at once (%s)" % G.eval('sent("treat.live")'))
+    G.execute("tick(0.1, 5)")
+    check(G.eval("PLAYING == ASSETS[MEDKIT].ConsumeMontage") and G.eval("hint()").startswith("Treating Rae: Small Medkit")
+          and 0 < (G.eval("TM.hint.p") or 0) < 1,
+          "the item's use animation plays on me, a bar under the crosshair, H not held (%s)" % G.eval("hint()"))
+    send(G, R); R.execute("tick()")
+    check("Gus is treating you" in R.eval('card("treat.me.Gus")'), "they see the treatment coming")
+    # H again: stopped, nothing used, their bar goes
+    G.execute("KEYS.H = true; tick(); KEYS.H = false")
+    check("cancelled" in G.eval('card("treat.do.Rae")') and "nothing used" in G.eval('card("treat.do.Rae")')
+          and G.eval("have(MEDKIT)") == 1 and G.eval("STOPPED") == 1 and not G.eval("hint()").startswith("Treating"),
+          "H again: stopped, nothing used, the animation and the bar stop (%s)" % G.eval('card("treat.do.Rae")'))
+    send(G, R); R.execute("tick()")
+    check(R.eval('card("treat.me.Gus")') == "", "...and their bar goes")
+    G.execute("tick(); PICKED = choose('Bandage'); tick(); GHOST_AT = { X = 500, Y = 0, Z = 0 }; tick(); GHOST_AT = { X = 150, Y = 0, Z = 0 }")
+    check(G.eval("PICKED") and "too far" in G.eval('card("treat.do.Rae")') and G.eval("have(BANDAGE)") == 2
+          and G.eval("have(MEDKIT)") == 1, "picked in the menu, then they walked off: stopped, nothing used")
+    G.execute("tick(); choose('Bandage'); tick(); YAW = 120; tick(); YAW = 0; tick()")
+    check("looked away" in G.eval('card("treat.do.Rae")') and G.eval("have(BANDAGE)") == 2 and G.eval("have(MEDKIT)") == 1,
+          "I looked away: stopped, nothing used")
+    # the whole use time: one used up here, then sent; first aid XP for me
+    G.execute("clear(); PICKED = choose('Bandage'); wait(3.5)")
+    check(G.eval("PICKED") and G.eval("have(BANDAGE)") == 1 and G.eval("have(MEDKIT)") == 1,
+          "the bandage picked in the menu: used up here after its use time, nothing else")
+    t_line = G.eval('sent("treat")')
+    check(t_line.startswith("T ") and (" 4 " + G.eval("BANDAGE") + " 1.000") in t_line, "...and sent to them (%s)" % t_line)
+    check(G.eval("XP") >= 5 and "Used Bandage on Rae" in G.eval('card("treat.do.Rae")'), "first aid XP for me, and told so")
+    # their game applies it to their own character, once
+    send(G, R); R.execute("tick()")
+    check(R.eval("MED.Health") == 70.0 and R.eval('MED["Bleed?"]') is False and R.eval("REGEN") == 1,
+          "their game heals them and stops the bleeding (the game's calls), once")
+    check("Gus used Bandage on you: +10 health, bleeding stopped" in R.eval('card("treat.got.Gus")'), "they're told who and what")
+    r_line = R.eval('sent("treat")')
+    check(r_line.startswith("R ") and " ok +10_health,_bleeding_stopped" in r_line, "the answer says what it did (%s)" % r_line)
+    R.execute("SENT['treat'] = {}; INBOX['treat'] = { ... }; tick(1.5)", t_line)
+    check(R.eval("MED.Health") == 70.0 and R.eval("REGEN") == 1 and R.eval('sent("treat")') == "",
+          "the same T again (a resend) does nothing more")
+    G.execute("INBOX['treat'] = { ... }; tick()", r_line)
+    check(G.eval('card("treat.do.Rae")') == "Rae: +10 health, bleeding stopped." and G.eval("have(BANDAGE)") == 1,
+          "the answer reaches me; nothing given back")
+    # their First Aid isn't mine: the giver's multiplier heals (their game's own one taken back out)
+    R.execute("NOW = NOW + 2; INBOX['treat'] = { 'T 77 1 ' .. BANDAGE .. ' 1.500' }; SKILLC.FirstAidMultiplier = 2.0; tick()")
+    check(R.eval("MED.Health") == 85.0, "healed by the giver's First Aid 1.5, not mine 2.0 (%s)" % R.eval("MED.Health"))
+    R.execute("SKILLC.FirstAidMultiplier = 1.0; INBOX['treat'] = { 'T 77 2 ' .. BANDAGE .. ' 1.000' }; tick()")
+    check(R.eval("MED.Health") == 85.0 and "too_soon" in R.eval('sent("treat")'), "a second one within 1 s: refused (too soon)")
+    # refusals give the item back: they healed up meanwhile
+    R.execute('SENT["treat"] = {}; MED.Health = 50.0; NOW = NOW + 2; tick(0.6)')
+    wire(G, R); G.execute("PICKED = choose('Bandage'); wait(3.5)")
+    check(G.eval("PICKED") and G.eval("have(BANDAGE)") == 0, "another bandage used up here")
+    R.execute('MED.Health = 100.0; tick(0.6)')
+    send(G, R); R.execute("tick()")
+    check("not_needed_any_more" in R.eval('sent("treat")') and R.eval("MED.Health") == 100.0, "not needed any more there: refused")
+    send(R, G); G.execute("tick()")
+    check(G.eval("have(BANDAGE)") == 1 and "back in your inventory" in G.eval('card("treat.do.Rae")'),
+          "a refused item comes back to me (%s)" % G.eval('card("treat.do.Rae")'))
+    R.execute("SENT['treat'] = {}; NOW = NOW + 2; MED.Health = 40.0; PLAYER['PlayerDead?'] = true; "
+              "INBOX['treat'] = { 'T 78 1 ' .. BANDAGE .. ' 1.0', 'T 78 2 /Game/Nope/DA_X.DA_X 1.0' }; tick()")
+    check("78 1 no dead" in R.eval('sent("treat")') and R.eval("MED.Health") == 40.0, "dead there: refused")
+    R.execute("SENT['treat'] = {}; NOW = NOW + 2; PLAYER['PlayerDead?'] = false; "
+              "INBOX['treat'] = { 'T 78 3 /Game/Nope/DA_X.DA_X 1.0' }; tick()")
+    check("78 3 no unknown_item" in R.eval('sent("treat")'), "an item their game doesn't know: refused")
+    # a lost answer: nothing comes back, ever (never an item twice)
+    R.execute('SENT["treat"] = {}; MED.Health = 50.0; MED["Bleed?"] = false; NOW = NOW + 2; tick(0.6)')
+    wire(G, R); G.execute("clear(); PICKED = choose('Bandage'); wait(3.5); LOST = SENT.treat[1]")
+    check(G.eval("PICKED") and G.eval("have(BANDAGE)") == 0 and (G.eval("LOST") or "").startswith("T "), "used up and sent")
+    G.execute("clear(); KEYS.H = false; tick(1.0, 31)")
+    check(G.eval("have(BANDAGE)") == 0, "no answer in 30 s: nothing given back")
+    G.execute("local s, id = LOST:match('^T (%S+) (%d+)'); INBOX['treat'] = { 'R ' .. s .. ' ' .. id .. ' no dead' }; tick()")
+    check(G.eval("have(BANDAGE)") == 0, "an answer later than that gives nothing back either")
+    # bad and foreign lines do nothing and break nothing
+    G.execute("INBOX['treat'] = { 'T', 'T a b c', 'R', 'R 1', 'T 5 1 notapath 1.0', 'R zz 1 no dead' }; "
+              "INBOX['treat.live'] = { 'S', 'S x y z', 'P', 'P 1 /Game/X', 'C', 'Q 1' }; tick()")
+    check(not any("safe() caught" in w for w in G.eval("WARNS").values()), "bad lines break nothing (%s)" % list(G.eval("WARNS").values()))
+    # down: the item gets them up first, then works
+    G.execute("give(BANDAGE, 1); tick()")
+    R.execute("clear(); NOW = NOW + 2; MED.Health = 100.0; HIT(); tick(0.6)")
+    check(R.eval("downed._shared.down") and " d " in R.eval('sent("treat.live")'), "down: they say so (%s)" % R.eval('sent("treat.live")'))
+    wire(G, R); G.execute("tick(); KEYS.H = true; tick(0.1, 3)")
+    check(G.eval("TM.open ~= nil") and G.eval("TM.open.items[1].does").startswith("gets them up")
+          and "DOWN" in G.eval("TM.open.info.status"),
+          "down: the menu's items get them up (%s)" % G.eval("TM.open and TM.open.items[1].does"))
+    G.execute("KEYS.H = false; tick()")
+    G.execute("PICKED = choose('Bandage'); wait(3.5)"); send(G, R, "treat"); R.execute("tick()")
+    check(G.eval("PICKED") and G.eval("have(BANDAGE)") == 0, "the bandage used up here")
+    check(R.eval("downed._shared.down") is True, "the item came: still down this frame (downed.lua gets them up)")
+    R.execute("tick()")
+    check(not R.eval("downed._shared.down") and R.eval("MED.Health") == 40.0 and R.eval("INPUT") is True,
+          "up at 30 health, then the bandage on top (%s)" % R.eval("MED.Health"))
+    check(" ok got_up" in R.eval('sent("treat")'), "the answer says it got them up (%s)" % R.eval('sent("treat")'))
+    # down, and something keeps them down (revive held): after 3 s it goes back
+    # (what I carry is read again at most once a second: a bandage picked up shows within 1 s)
+    G.execute("give(BANDAGE, 1); clear(); KEYS.H = false; tick(0.6, 2)")
+    R.execute("clear(); NOW = NOW + 2; MED.Health = 100.0; HIT(); tick(0.6)")
+    wire(G, R); G.execute("PICKED = choose('Bandage'); wait(3.5)"); send(G, R, "treat")
+    check(G.eval("PICKED") and G.eval("have(BANDAGE)") == 0, "down again: another bandage used up here")
+    R.execute("tick(); downed._shared.revive = nil; tick(0.5, 7)")
+    check(R.eval("downed._shared.down") and "no still_down" in R.eval('sent("treat")'), "still down after 3 s: refused")
+    send(R, G, "treat"); G.execute("tick()")
+    check(G.eval("have(BANDAGE)") == 1, "...and the item comes back")
+    # the world goes mid-treatment: stopped quietly, nothing used
+    R.execute("downed._shared.down = false; MED.Health = 60.0; clear(); NOW = NOW + 2; tick(0.6)")
+    wire(G, R); G.execute("clear(); PICKED = choose('Bandage'); wait(1.0); for _, f in ipairs(RESETS) do f() end; tick()")
+    check(G.eval("have(BANDAGE)") == 1 and "C " in G.eval('sent("treat.live")') and G.eval('card("treat.do.Rae")') == "",
+          "a world reset mid-treatment: stopped quietly, nothing used")
+    # two teammates (a host with two guests, a guest next to another guest): each has their own copy; one press
+    # treats one player, the one nearest my crosshair, and while I treat one the other gets no prompt
+    M = side("Rae")
+    M.execute(r"""
+        GHOSTS, NAMES = { mate1 = { X = 150, Y = 30, Z = 0 } }, { mate1 = "Ivy" }
+        package.preload["mirror.ghost"] = function(_, tag)
+            return { location = function() return GHOSTS[tag] end, get = function() return GHOST end } end
+        package.preload["mirror.link"] = function(_, tag) return { peer_name = function() return NAMES[tag] end } end
+        package.preload["mirror.events"] = function(_, tag) return evmock { new = function(name)
+            local ch = tag .. ":" .. name
+            SENT[ch], INBOX[ch] = SENT[ch] or {}, INBOX[ch] or {}
+            return { send = function(self, p) table.insert(SENT[ch], p) end,
+                     pump = function(self, fn) local q = INBOX[ch]; INBOX[ch] = {}; for _, p in ipairs(q) do fn(p) end end } end } end
+        IVY = require("mirror.peers")._new_instance("mate1", "mate").require("mirror.treat")
+        IVY.init({}, function() return HERE end)
+        function tick(s, n) for i = 1, (n or 1) do NOW = NOW + (s or 0.1); downed.tick(s or 0.1); treat.tick(s or 0.1); IVY.tick(s or 0.1) end end
+        IVY_YAW = math.deg(math.atan(30, 150))
+        give(BANDAGE, 3); give(MEDKIT, 1)
+        INBOX["treat.live"] = { "S 60 100 - 100" }; INBOX["mate1:treat.live"] = { "S 50 100 - 100" }
+        tick(0.1, 2)
+    """)
+    check(M.eval("IVY ~= treat"), "(setup) the other teammate has their own treat.lua")
+    check(M.eval("hint()") == "[H]  Treat Rae", "both hurt and in reach: only the one nearest my crosshair is offered (%s)" % M.eval("hint()"))
+    M.execute("YAW = IVY_YAW; tick(0.1, 3)")
+    check(M.eval("hint()") == "[H]  Treat Ivy", "turned to the other: now only they are (%s)" % M.eval("hint()"))
+    M.execute("YAW = 0; tick(0.1, 3); KEYS.H = true; tick(0.1, 3); YAW = IVY_YAW; tick(0.1, 3)")
+    check(M.eval("TM.open ~= nil") and M.eval("TM.open.info.title") == "RAE" and M.eval("TM.opened") == 1,
+          "the menu up for one: turning to the other keeps it theirs, no second menu")
+    M.execute("KEYS.H = false; tick(); YAW = 0; tick(0.1, 3); PICKED = choose('Bandage'); wait(1.0); YAW = IVY_YAW; wait(0.5)")
+    check(M.eval("PICKED") and "P 1 " in M.eval('sent("treat.live")') and "P " not in M.eval('sent("mate1:treat.live")'),
+          "the item picked treats the one I was looking at, nobody else")
+    check("Ivy" not in M.eval("hint()"), "...and while I treat them the other isn't offered (%s)" % M.eval("hint()"))
+    M.execute("wait(2.0)")
+    check(M.eval("have(BANDAGE)") == 2 and M.eval('sent("treat")').startswith("T ") and M.eval('sent("mate1:treat")') == "",
+          "one bandage used, sent to that one player")
+    M.execute("wait(1.0)")
+    check(M.eval("hint()") == "[H]  Treat Ivy" and "P " not in M.eval('sent("mate1:treat.live")'), "done: the other is offered again")
+    # no radial menu (its class not loaded, or it couldn't be made): H held uses the best item, as a tap does
+    N = side("Rae")
+    N.execute('NO_MENU = true; give(BANDAGE, 1); INBOX["treat.live"] = { "S 60 100 b 100" }; tick(); KEYS.H = true; tick(0.1, 3)')
+    check(("P 1 " + N.eval("BANDAGE")) in N.eval('sent("treat.live")') and N.eval("TM.open") is None,
+          "no radial menu: H held uses the best item (%s)" % N.eval('sent("treat.live")'))
+    # the wiring: every player's copy, the main tick, the name tag
+    src = {n: open(os.path.join(SCRIPTS, "mirror", n), encoding="utf-8").read() for n in ("peers.lua", "phase1.lua", "nametag.lua")}
+    check("treat = true" in src["peers.lua"] and "meds = true" in src["peers.lua"] and "treatmenu = true" in src["peers.lua"],
+          "treat is per player; meds and the treat menu one per game (peers.lua)")
+    check(src["phase1.lua"].count("treat.init(cfg, same_world)") == 2 and src["phase1.lua"].count('perf.run("treat"') == 2
+          and "treat.stop" in src["phase1.lua"], "started, ticked and stopped with co-op (both start paths)")
+    check("tr.health" in src["nametag.lua"] and "tag_line" not in src["nametag.lua"], "the name tag shows their health bar, no status line")
+
+
+def the_treat_menu_is_the_games_radial_with_my_items():
+    # user 2026-12-23: "change the notification popup too a nice radial menu that pops up when you hold h on them and you
+    # can choose which medical items to use and there are descriptions when your hovering over the item etc make it AAA"
+    print("the_treat_menu_is_the_games_radial_with_my_items")
+    L = lua()
+    L.execute(FAKES + r"""
+        MADE, MENUS, ICONS, MODE, LOOK, MOUSE, AXES, CURSOR = {}, {}, {}, nil, 0, nil, {}, false
+        MOUSEPOS = { X = 960, Y = 540 }
+        local function widget(c, extra)
+            local w = obj({ cls = c, kids = {}, GetClass = function() return cls(c) end })
+            if c == "Image" then w.Brush = { DrawAs = 3, OutlineSettings = { RoundingType = 0, Width = 1 } } end
+            for k, v in pairs(extra or {}) do w[k] = v end
+            setmetatable(w, { __index = function(o, k) return function(self, ...)
+                local a = { ... }
+                if k == "SetVisibility" then o.vis = a[1]
+                elseif k == "SetText" then o.text = a[1]
+                elseif k == "SetPercent" then o.pct = a[1]
+                elseif k == "SetBrushResourceObject" then o.brush = a[1]
+                elseif k == "SetBrush" then o.brushset = a[1]
+                elseif k == "SetAutoWrapText" then o.wrap = a[1]
+                elseif k == "SetBrushFromTexture" then o.tex = a[1]
+                elseif k == "SetPosition" then o.pos = a[1]
+                elseif k == "SetZOrder" then o.zo = a[1]
+                elseif k == "RemoveFromParent" then o.removed = true
+                elseif k == "AddToViewport" then o.z = a[1]
+                elseif k == "SetContent" then o.kids[1] = a[1]
+                elseif k == "GetContent" then return o.kids[1]
+                elseif k:find("^AddChildTo") then
+                    o.kids[#o.kids + 1] = a[1]
+                    local s = widget(k .. "Slot")
+                    local sl = rawget(o, "slots") or {}
+                    sl[#o.kids] = s; rawset(o, "slots", sl)
+                    return s
+                end
+            end end })
+            MADE[#MADE + 1] = w
+            return w
+        end
+        -- the game's radial (UMG_RadialMenu as decompiled): SetIndex, UpdateSegments, custom input; its own mouse read
+        -- sets Index (the tests set it as that read would)
+        local function ring()
+            local r = widget("UMG_RadialMenu_C", { Index = 0, bUseCustomInput = false, UseDeadzoneEvents = false })
+            r.kids = { 1, 2, 3, 4, 5, 6, 7 }
+            r.ClearChildren = function(self) self.cleared = true; self.kids = {} end
+            r.UpdateSegments = function(self, n) self.Segments = n end
+            r.AddChildToRadialMenu = function(self, ic) self.kids[#self.kids + 1] = ic end
+            r.SetIndex = function(self, i) self.Index = i end
+            r.SetCustomInput = function(self, d) self.custom = d end
+            r.SetInputDirection = function(self, d)
+                self.dir = d
+                local n, a = self.Segments, (math.deg(math.atan(d.X, -d.Y)) + 360) % 360
+                self.Index = math.floor((a + 180 / n) / (360 / n)) % n
+            end
+            return r
+        end
+        local MENU_C, ICON_C, SHELL_C = obj({ name = "menu" }), obj({ name = "icon" }), obj({ name = "shell" })
+        HAVE = { menu = true, fx = true }
+        WBL = obj({
+            Create = function(_, pc, c)
+                if c == MENU_C then
+                    local w = widget("UI_RadialMenu_C", { WidgetTree = { RootWidget = widget("CanvasPanel") }, UMG_RadialMenu = ring() })
+                    MENUS[#MENUS + 1] = w
+                    return w
+                elseif c == ICON_C then
+                    -- (its tree in the game: SizeBox > ScaleBox > Overlay > Icon, kit 2026-12-23)
+                    local root, scale, inner, img = widget("SizeBox"), widget("ScaleBox"), widget("Overlay"), widget("Image")
+                    root.kids[1], scale.kids[1], inner.kids[1] = scale, inner, img
+                    local w = widget("UI_RadialIcon_C", { WidgetTree = { RootWidget = root }, Icon = img })
+                    ICONS[#ICONS + 1] = w
+                    return w
+                elseif c == SHELL_C then return widget("Shell", { WidgetTree = {} }) end
+            end,
+            SetInputMode_GameAndUIEx = function(_, pc, w, lock) MODE, FOCUS, LOCK = "game+ui", w, lock end,
+            SetInputMode_GameOnly = function() MODE = "game" end })
+        WLL = obj({ GetViewportSize = function() return { X = 1920, Y = 1080 } end, GetViewportScale = function() return 1.0 end,
+                    GetMousePositionOnViewport = function() return MOUSEPOS end })
+        StaticFindObject = function(p)
+            local c = p:match("^/Script/UMG%.(%w+)$")
+            if c then return obj({ name = c }) end
+            if p:find("Default__WidgetBlueprintLibrary", 1, true) then return WBL end
+            if p:find("Default__WidgetLayoutLibrary", 1, true) then return WLL end
+            if p:find("UI_RadialMenu_C", 1, true) then return HAVE.menu and MENU_C or nil end
+            if p:find("UI_RadialIcon_C", 1, true) then return ICON_C end
+            if p:find("BP_StatTextW_C", 1, true) then return SHELL_C end
+            local fx = p:match("^/Game/UI/Textures/Medical/(%w+)%.")
+            if fx then return HAVE.fx and obj({ tex = fx }) or nil end
+            return nil
+        end
+        StaticConstructObject = function(c) return widget(c.name) end
+        FText = function(s) return s end
+        FName = function(s) return s end
+        PC = obj({ SetIgnoreLookInput = function(_, b) LOOK = LOOK + (b and 1 or -1) end,
+                   SetMouseLocation = function(_, x, y) MOUSE = { x, y } end,
+                   GetInputAnalogKeyState = function(_, k) return AXES[k.KeyName] or 0 end })
+        setmetatable(PC, { __index = function(_, k) if k == "bShowMouseCursor" then return CURSOR end end })
+        RESETS, CLEARED = {}, {}
+        package.loaded["mirror.game"] = { controller = function() return PC end, world = function() return obj({}) end,
+            on_world_reset = function(f) RESETS[#RESETS + 1] = f end, on_widgets_cleared = function(f) CLEARED[#CLEARED + 1] = f end }
+        package.loaded["mirror.gamepad"] = { OPT = { swap = false } }
+        tm = require("mirror.treatmenu")
+        tm.init()
+        MAT1, MAT3 = obj({}), obj({})
+        ITEMS = { { da = "/M/Medkit", name = "Small Medkit", count = 1, does = "+40 health, stops the bleeding", secs = 4.0, mat = MAT1 },
+                  { da = "/M/Bandage", name = "Bandage", count = 2, does = "stops the bleeding", secs = 3.0 },
+                  { da = "/M/Splint", name = "Splint", count = 3, does = "sets the broken bone", secs = 5.5, mat = MAT3 } }
+        INFO = { title = "RAE", status = "60/100 HP, BLEEDING", hp = "60/100", fx = { "bleed" } }
+        function R() return MENUS[#MENUS].UMG_RadialMenu end
+        -- the middle's lines: title, count and time (or the words for their condition), the icon row, what it does
+        function vbox() local ov = MENUS[#MENUS].WidgetTree.RootWidget.kids[1]; return ov.kids[#ov.kids].kids[1] end
+        function mid(i) local k = vbox().kids; if i == 3 then i = #k end; return rawget(k[i], "text") end
+        function row() local k = vbox().kids; return #k == 4 and k[3].cls == "HorizontalBox" and k[3] or nil end
+        -- the icons shown in the row (their textures' names), and the health beside them
+        function shown()
+            local out = {}
+            for _, b in ipairs(row().kids) do if b.cls == "SizeBox" and b.vis == 4 then out[#out + 1] = b.kids[1].tex.tex end end
+            return table.concat(out, ",")
+        end
+        function hp() return rawget(row().kids[1], "text") end
+        -- the pointer: the canvas's second child (after the middle), its slot's position
+        function ptr() local c = MENUS[#MENUS].WidgetTree.RootWidget; return c.kids[2] and c.slots[2] end
+        function at() local p = ptr() and rawget(ptr(), "pos"); return p and (p.X .. "," .. p.Y) or "none" end
+        -- the words on an icon: on an Overlay of its own between the root SizeBox and the game's ScaleBox (full size,
+        -- not scaled down with the picture)
+        function wrap(ic) local o = ic.WidgetTree.RootWidget.kids[1]; return o.cls == "Overlay" and o.kids[1].cls == "ScaleBox" and o or nil end
+        function texts(ic) local out = {}; for _, k in ipairs(wrap(ic) and wrap(ic).kids or {}) do if type(k) == "table" and rawget(k, "text") then out[#out + 1] = k.text end end; return table.concat(out, ",") end
+        function disc() local ov = MENUS[#MENUS].WidgetTree.RootWidget.kids[1]; return #ov.kids == 2 and rawget(ov.kids[1].kids[1], "brushset") end
+    """)
+    check(L.eval('tm.open("k1", ITEMS, INFO)') is True and L.eval("#MENUS") == 1, "it opens: the game's radial menu, made for me")
+    check(L.eval("R().cleared") and L.eval("R().Segments") == 3 and L.eval("#R().kids") == 3 and L.eval("R().UseDeadzoneEvents"),
+          "the game's own seven items cleared; one segment per item of mine; the middle points at nothing")
+    check(L.eval("ICONS[1].Icon.brush == MAT1") and L.eval("ICONS[3].Icon.brush == MAT3"), "each item with its inventory picture")
+    check(L.eval("texts(ICONS[1])") == "x1" and L.eval("texts(ICONS[3])") == "x3", "...and my count on it")
+    check(L.eval("rawget(ICONS[2].Icon, 'brush')") is None and L.eval("ICONS[2].Icon.vis") == 2
+          and L.eval("texts(ICONS[2])") == "Bandage,x2",
+          "no picture (its slot not built): the game's default icon hidden, its name in its place (%s)" % L.eval("texts(ICONS[2])"))
+    check(L.eval("disc() and disc().DrawAs") == 4 and L.eval("disc().OutlineSettings.RoundingType") == 1,
+          "a dark disc behind the words: the image's own brush drawn as a circle")
+    check(L.eval("MODE") == "game+ui" and L.eval("FOCUS == MENUS[1]") and L.eval("MOUSE[1]") == 960 and L.eval("MOUSE[2]") == 540
+          and L.eval("LOOK") == 1, "as the game opens its own: game-and-UI input on it, the cursor in the middle, the camera still")
+    check(L.eval('tm.tick("k1")') is None and L.eval("mid(1)") == "RAE" and L.eval("row() ~= nil")
+          and "in the middle to cancel" in L.eval("mid(3)"), "pointing at nothing: who, and how to use it")
+    check(L.eval("row().vis") == 4 and L.eval("vbox().kids[2].vis") == 1 and L.eval("shown()") == "bleed01"
+          and L.eval("hp()") == "60/100",
+          "...what ails them as the game's own icons, beside their health; no words (%s, %s)" % (L.eval("shown()"), L.eval("hp()")))
+    check(L.eval("#row().kids") == 6 and all(L.eval("row().kids[%d].kids[1].tex ~= nil" % i) for i in range(2, 7)),
+          "an icon made for each of the five: heavy bleeding, bleeding, broken bone, infection, radiation")
+    L.execute('INFO = { title = "RAE", status = "x", hp = "DOWN   20/100", fx = { "heavy", "bone", "infected", "rad" } }; tm.tick("k1", INFO)')
+    check(L.eval("shown()") == "bleed02,brokenbone,Infection,rad01" and L.eval("hp()") == "DOWN   20/100",
+          "their condition moves: the icons with it (%s)" % L.eval("shown()"))
+    L.execute('INFO = { title = "RAE", status = "60/100 HP, BLEEDING", hp = "60/100", fx = { "bleed" } }; tm.tick("k1", INFO)')
+    L.execute("R().Index = 1")
+    check(L.eval('tm.tick("k1")') == 2 and L.eval("mid(1)") == "BANDAGE" and L.eval("mid(2)") == "x2   3.0 s"
+          and L.eval("mid(3)") == "Stops the bleeding", "pointing at an item: its name, my count, its use time, what it does")
+    check(L.eval("row().vis") == 1 and L.eval("vbox().kids[2].vis") == 4, "...and the icon row makes way for the count line")
+    L.execute("R().Index = 2")
+    check(L.eval('tm.tick("k1")') == 3 and L.eval("mid(2)") == "x3   5.5 s", "...and the next")
+    L.execute('ITEMS[3].does = nil; tm.tick("k1", INFO)')
+    check(L.eval("mid(3)") == "Not needed any more", "an item that stopped helping says so")
+    check(L.eval('tm.tick("k2")') is None and L.eval('tm.close("k2")') is None and L.eval('tm.open("k2", ITEMS, INFO)') is False
+          and L.eval('tm.is_open("k1")'), "another player's copy can't read, close or open over it")
+    # the camera stick points (the radial's custom input); the mouse takes over once it moves
+    check(L.eval("at()") == "960.0,540.0" and L.eval("ptr().zo") == 100 and L.eval("MENUS[1].WidgetTree.RootWidget.kids[2].vis") == 3,
+          "a pointer shows where the mouse is, over everything, never in the way of a click (%s)" % L.eval("at()"))
+    L.execute('AXES.Gamepad_RightX = 0.9; R().Index = -1; tm.tick("k1")')
+    check(L.eval("R().bUseCustomInput") and L.eval("R().custom.X") == 0.9 and L.eval("R().dir.X") == 0.9
+          and L.eval('tm.tick("k1")') == 2, "the camera stick to the right points at the item there")
+    check(L.eval("at()") == "1080.0,540.0", "...the pointer the stick's way, at the items' ring (%s)" % L.eval("at()"))
+    L.execute('AXES.Gamepad_RightX = 0.2; tm.tick("k1")')
+    check(L.eval("R().bUseCustomInput") and L.eval('tm.tick("k1")') == 2 and L.eval("at()") == "1080.0,540.0",
+          "let go of the stick: still that item, the pointer where the stick left it")
+    L.execute('MOUSEPOS = { X = 990, Y = 540 }; tm.tick("k1")')
+    check(L.eval("R().bUseCustomInput") is False and L.eval("at()") == "990,540",
+          "the mouse moved: it points again, the pointer on the mouse (%s)" % L.eval("at()"))
+    L.execute("R().Index = 0")
+    check(L.eval('tm.close("k1")') == 1 and L.eval("MODE") == "game" and L.eval("LOOK") == 0 and L.eval("MENUS[1].removed"),
+          "closed: the item pointed at, game input back, the camera free, the menu gone")
+    check(L.eval('tm.is_open()') is False and L.eval('tm.tick("k1")') is None, "...and nothing left open")
+    L.execute('tm.open("k1", ITEMS, INFO); CURSOR = true; MODE = "ui"; R().Index = -1')
+    check(L.eval('tm.close("k1")') is None and L.eval("MODE") == "ui" and L.eval("LOOK") == 0,
+          "a menu came up over it (the pause menu): closed, its input left alone, nothing picked")
+    L.execute("CURSOR = false")
+    # the line under the crosshair
+    L.execute('tm.hint("k1", "[H]  Treat Rae")')
+    L.execute("SHELLW = nil; for _, w in ipairs(MADE) do if w.cls == 'Shell' then SHELLW = w end end")
+    check(L.eval("SHELLW ~= nil") and L.eval("SHELLW.vis") == 3 and L.eval("SHELLW.z") is not None,
+          "a line under the crosshair while one can be treated")
+    L.execute('tm.hint("k2", "[H]  Treat Ivy")')
+    L.execute("TEXTS = {}; for _, w in ipairs(MADE) do if w.cls == 'TextBlock' and rawget(w, 'text') then TEXTS[#TEXTS + 1] = w.text end end")
+    check(L.eval("TEXTS[#TEXTS]") == "[H]  Treat Rae", "another copy's line waits while one shows")
+    L.execute('tm.hint("k1", "Treating Rae: Bandage", 0.5)')
+    L.execute("BAR = nil; for _, w in ipairs(MADE) do if w.cls == 'ProgressBar' then BAR = w end end")
+    check(L.eval("BAR.pct") == 0.5, "treating: a bar under it")
+    L.execute('tm.open("k1", ITEMS, INFO)')
+    check(L.eval("SHELLW.vis") == 1, "the menu up: the line goes")
+    L.execute('tm.close("k1"); tm.hint("k1", nil)')
+    check(L.eval("SHELLW.vis") == 1, "hidden when asked")
+    # the world goes with it up: closed, the next world's input untouched; the game clearing the screen: the camera back
+    L.execute('tm.open("k1", ITEMS, INFO); MODE = "loading"; for _, f in ipairs(RESETS) do f() end')
+    check(L.eval("tm.is_open()") is False and L.eval("MODE") == "loading" and L.eval("MENUS[#MENUS].removed"),
+          "a world reset: closed, the next world's input untouched")
+    L.execute('LOOK = 0; tm.open("k1", ITEMS, INFO); for _, f in ipairs(CLEARED) do f() end')
+    check(L.eval("tm.is_open()") is False and L.eval("LOOK") == 0, "the game cleared every widget: the camera given back")
+    L.execute('HAVE.fx = false; tm.open("k1", ITEMS, INFO); tm.tick("k1")')
+    check(L.eval("tm.is_open()") and L.eval("vbox().kids[2].text") == "60/100 HP, BLEEDING" and L.eval("vbox().kids[2].vis") == 4
+          and L.eval("#vbox().kids[3].kids") == 1, "the game's icons not loaded: their condition in words, as before")
+    L.execute('tm.close("k1"); HAVE.fx = true; HAVE.menu = false')
+    check(L.eval('tm.open("k1", ITEMS, INFO)') is False and L.eval("LOOK") == 0, "no radial class loaded: it doesn't open")
 
 
 def a_lethal_hit_in_coop_downs_the_player_until_revived_given_up_or_bled_out():
@@ -11437,7 +12375,15 @@ def searched_containers_show_looted_for_everyone():
                 fn({ relay_send = function(p) RELAYS[#RELAYS + 1] = p end }) end }
             util = require("mirror.util")
             util.ensure_hook = function(p, fn) HOOKS[p] = fn; return true end
-            FindAllOf = function(c) local t = {}; for _, o in ipairs(WORLD) do if o.cname == c then t[#t + 1] = o end end; return t end
+            util.hook = function(p, fn) HOOKS[p] = fn; return true end
+            local found = {}
+            StaticFindObject = function(p)
+                if not p:find("^/Game/Inventory/Containers/") then return nil end
+                found[p] = found[p] or cls(p:match("[^:%.]+$"))
+                return found[p]
+            end
+            -- (every box is a BP_LootContainer child: FindAllOf of the master gives them all, as in game)
+            FindAllOf = function(c) local t = {}; for _, o in ipairs(WORLD) do if o.cname == c or c == "BP_LootContainer_C" then t[#t + 1] = o end end; return t end
             function box(cname, x, extra)
                 local o = obj(extra or {})
                 o.cname, o.ContainerLooted, o.writes = cname, false, 0
@@ -11445,6 +12391,8 @@ def searched_containers_show_looted_for_everyone():
                 o.GetFullName = function() return cname .. " /Game/Maps/World.World:PersistentLevel." .. cname .. "_1" end
                 o.K2_GetActorLocation = function() return { X = x, Y = 0, Z = 0 } end
                 WORLD[#WORLD + 1] = o
+                local h = HOOKS["/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C:ReceiveBeginPlay"]
+                if h then h(P(o)) end
                 return o
             end
             function P(v) return { get = function() return v end } end
@@ -11455,7 +12403,7 @@ def searched_containers_show_looted_for_everyone():
             looted.init({}, role, { in_world = function() return INW end })
             -- (game time: util.all_of keeps a class's list for 5 s of os.clock)
             CLOCK = 0; os.clock = function() return CLOCK end
-            function run(s) for i = 1, math.floor(s * 10 + 0.5) do CLOCK = CLOCK + 0.1; looted.tick(0.1) end end
+            function run(s) for i = 1, math.floor(s * 10 + 0.5) do CLOCK = CLOCK + 0.1; util.new_frame(); looted.tick(0.1) end end
             run(0.1)
         """, role, inw)
         return L
@@ -11514,7 +12462,7 @@ def searched_containers_show_looted_for_everyone():
         check("waiting" not in L.eval('looted.status()'), "%s: status: nothing waiting (%s)" % (role, L.eval('looted.status()')))
         L.execute(r"""
             INBOX = { "S Gone_C@7000,0,0" }; run(0.1)
-            run(610)
+            run(620)   -- (KEEP_S 600 + one RETRY_S 15)
             GONE = looted._test.later()["Gone_C@7000,0,0"]
         """)
         check(L.eval('GONE') is None, "%s: one that never shows up is dropped after 10 min" % role)
@@ -11575,6 +12523,33 @@ def searched_containers_show_looted_for_everyone():
         if role == "host":
             check(L.eval('RL') == "R Pick_Crate_C@650,0,0" and L.eval('NR2') == L.eval('NR') + 1,
                   "host: a guest's refill is passed on to the other guests")
+        # report 2026-12-19: the game refills ~2000 containers at once; sent in one tick, the channel dropped every
+        # one past its 512 unconfirmed (searches with them). They go out 40 a second; a search meanwhile wins.
+        L.execute(r"""
+            local many = {}
+            for i = 1, 2000 do local b = box("Mass_Crate_C", 100000 + i * 10); b.ContainerLooted = true; many[i] = b end
+            for _, b in ipairs(many) do HOOKS[RLC](P(b)) end
+            for _, b in ipairs(many) do b.ContainerLooted = false end
+            M0 = #SENT; run(0.1); M1 = #SENT - M0
+            local out = {}
+            for i = M0 + 1, #SENT do out[SENT[i]] = true end
+            local pick
+            for i = 1, #many do if not out["R Mass_Crate_C@" .. (10000 + i) .. ",0,0"] then pick = i; break end end
+            PICK_ID = "Mass_Crate_C@" .. (10000 + pick) .. ",0,0"
+            HOOKS[LC](P(many[pick])); many[pick].ContainerLooted = true; run(0.1)
+            run(60)
+            LAST_R, LAST_S = 0, 0
+            for i = M0 + 1, #SENT do
+                if SENT[i] == "R " .. PICK_ID then LAST_R = i end
+                if SENT[i] == "S " .. PICK_ID then LAST_S = i end
+            end
+            NR_ALL = 0
+            for i = M0 + 1, #SENT do if SENT[i]:sub(1, 2) == "R " then NR_ALL = NR_ALL + 1 end end
+        """)
+        check(L.eval('M1') <= 40, "%s: a world refill isn't sent in one tick (%s in the first 0.1 s)" % (role, L.eval('M1')))
+        check(L.eval('NR_ALL') == 1999, "%s: ...but every refill goes out within a minute (%s of 1999)" % (role, L.eval('NR_ALL')))
+        check(L.eval('LAST_S') > 0 and L.eval('LAST_R') == 0,
+              "%s: a container searched again before its refill went out: only the search is sent" % role)
 
     # a guest at home (not in the host's world) neither sends nor takes
     L = setup("guest", False)
@@ -11590,6 +12565,149 @@ def searched_containers_show_looted_for_everyone():
     L = setup("host")
     L.execute('looted.relay_send("S A_C@1,0,0"); looted.relay_send("S A_C@1,0,0")')
     check(L.eval('#SENT') == 1, "host: a relayed container is sent to this guest once")
+
+
+def looted_refill_wave_is_spread_and_walks_once():
+    # reports 2026-12-14 (8 refills in one 1347 ms frame) and 2026-12-19 (35 frames of 100 ms+): every refill or search
+    # that came in walked its container's class (FindAllOf, 30-40 ms in game) and they all ran in the frame they came.
+    print("looted_refill_wave_is_spread_and_walks_once")
+    L = lua()
+    L.execute(FAKES + r"""
+        HOOKS, SENT, INBOX, WORLD = {}, {}, {}, {}
+        package.loaded["mirror.events"] = evmock { new = function(name)
+            return { send = function(self, p) SENT[#SENT + 1] = p end,
+                     pump = function(self, fn) local q = INBOX; INBOX = {}; for _, p in ipairs(q) do fn(p) end end } end }
+        package.loaded["mirror.game"] = { on_world_reset = function() end }
+        package.loaded["mirror.peers"] = { relay = function() end }
+        util = require("mirror.util")
+        util.ensure_hook = function(p, fn) HOOKS[p] = fn; return true end
+        util.hook = function(p, fn) HOOKS[p] = fn; return true end
+        local found = {}
+        StaticFindObject = function(p)
+            if not p:find("^/Game/Inventory/Containers/") then return nil end
+            found[p] = found[p] or cls(p:match("[^:%.]+$"))
+            return found[p]
+        end
+        LCP = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        -- (FindAllOf of a master gives its children's objects too; every box here is a BP_LootContainer child)
+        WALKS = 0
+        FindAllOf = function(c)
+            WALKS = WALKS + 1
+            local t = {}
+            for _, o in ipairs(WORLD) do if o.cname == c or c == "BP_LootContainer_C" then t[#t + 1] = o end end
+            return t
+        end
+        CLOCK = 0; os.clock = function() return CLOCK end
+        PER_TICK, RAN = {}, 0
+        function box(cname, x, quiet)   -- quiet: its BeginPlay never reaches the hook (only a walk finds it)
+            local o = obj({})
+            o.cname, o.ContainerLooted = cname, true
+            o.GetClass = function() return cls(cname) end
+            o.GetFullName = function() return cname .. " /Game/Maps/World.World:PersistentLevel." .. cname .. "_1" end
+            o.K2_GetActorLocation = function() return { X = x, Y = 0, Z = 0 } end
+            -- (a refill's own work here: 0.5 ms of the frame)
+            o.Bind_Refill = function() CLOCK = CLOCK + 0.0005; RAN = RAN + 1; o.ContainerLooted = false end
+            WORLD[#WORLD + 1] = o
+            local h = HOOKS[LCP .. ":ReceiveBeginPlay"]
+            if h and not quiet then h({ get = function() return o end }) end
+            return o
+        end
+        -- (an ended actor: EndPlay, and no walk finds it after)
+        function end_play(o)
+            HOOKS["/Script/Engine.Actor:ReceiveEndPlay"]({ get = function() return o end })
+            for i, w in ipairs(WORLD) do if w == o then table.remove(WORLD, i); break end end
+        end
+        for c = 1, 30 do for i = 1, 10 do box("Kind" .. c .. "_C", c * 100000 + i * 1000) end end
+        looted = require("mirror.looted")
+        looted.init({}, "guest", { in_world = function() return true end })
+        function tick(dt) CLOCK = CLOCK + (dt or 0.016); util.new_frame(); local r0 = RAN; looted.tick(dt or 0.016); PER_TICK[#PER_TICK + 1] = RAN - r0 end
+        tick()
+        for c = 1, 30 do for i = 1, 10 do INBOX[#INBOX + 1] = string.format("R Kind%d_C@%d,0,0", c, (c * 100000 + i * 1000) // 10) end end
+        for i = 1, 200 do tick() end
+        MAXT = 0; for _, n in ipairs(PER_TICK) do if n > MAXT then MAXT = n end end
+        LEFT = 0; for _, o in ipairs(WORLD) do if o.ContainerLooted then LEFT = LEFT + 1 end end
+        WAVE_WALKS = WALKS
+        BY_ID = (looted._test.ix().by_id["Kind1_C@10100,0,0"] or {}).a == WORLD[1]
+        -- one that ended (EndPlay) is out of the table: its id is never answered with the old object
+        ENDED, TOUCH2 = WORLD[3], 0
+        end_play(ENDED)
+        ENDED.GetClass = function() TOUCH2 = TOUCH2 + 1; return cls("Kind1_C") end
+        INBOX = { "S Kind1_C@10300,0,0" }; tick()
+        ENDED_WAITS = looted._test.later()["Kind1_C@10300,0,0"] ~= nil
+        -- a container that came after the walk (its BeginPlay), then one that isn't in this world at all
+        NEWB = box("Late_C", 9900000); NEWB.ContainerLooted = false
+        W0 = WALKS; INBOX = { "S Late_C@990000,0,0" }; tick(); tick()
+        LATE_OK, LATE_W = NEWB.ContainerLooted == true, WALKS - W0
+        W1 = WALKS; INBOX = { "S Nowhere_C@1,2,3" }; for i = 1, 120 do tick(0.5) end
+        GONE_W = WALKS - W1
+        WAITING = looted._test.later()["Nowhere_C@1,2,3"] ~= nil
+        -- a world load: the table is read again a slice a frame (0.1 ms per container here); one that ends meanwhile
+        -- is never touched again (its slot can be another object by then)
+        looted.forget()
+        for _, o in ipairs(WORLD) do local f = o.K2_GetActorLocation; o.K2_GetActorLocation = function() CLOCK = CLOCK + 0.0001; return f() end end
+        DOOMED, TOUCH = WORLD[250], 0
+        WORLD[1].ContainerLooted = false
+        W2 = WALKS; INBOX = { "S Kind1_C@10100,0,0" }; tick()
+        end_play(DOOMED)
+        DOOMED.GetClass = function() TOUCH = TOUCH + 1; return cls("Kind25_C") end
+        DOOMED.K2_GetActorLocation = function() TOUCH = TOUCH + 1; return { X = 0, Y = 0, Z = 0 } end
+        PASS_FRAMES = 1
+        while not looted._test.ix().ready and PASS_FRAMES < 500 do tick(); PASS_FRAMES = PASS_FRAMES + 1 end
+        tick()
+        RELOAD_OK, RELOAD_W, RELOAD_TOUCH = WORLD[1].ContainerLooted == true, WALKS - W2, TOUCH
+        -- containers whose BeginPlay the hook never saw (Sentinel R1: a list only grows through BeginPlay): a search and
+        -- a refill for them miss, and land after the walk the miss asks for. HID_O: refilled there, then searched there
+        -- again, and it streams in here between: the search stands, the older refill isn't replayed over it
+        HID_S = box("Hidden_C", 7700000, true); HID_S.ContainerLooted = false
+        HID_R = box("Hidden_C", 7710000, true)
+        HID_O = box("Hidden_C", 7720000, true); HID_O.ContainerLooted = false
+        T3 = CLOCK
+        INBOX = { "S Hidden_C@770000,0,0", "R Hidden_C@771000,0,0", "R Hidden_C@772000,0,0", "S Hidden_C@772000,0,0" }
+        tick(); tick()
+        HOOKS[LCP .. ":ReceiveBeginPlay"]({ get = function() return HID_O end })
+        HID_AT = nil
+        for i = 1, 400 do
+            tick(0.5)
+            if not HID_AT and HID_S.ContainerLooted and not HID_R.ContainerLooted then HID_AT = CLOCK - T3 end
+        end
+        HID_O_OK, HID_GAP = HID_O.ContainerLooted == true, looted._test.ix().gap
+        -- a miss that never resolves (a container not loaded here): the walks it asks for get rarer; a refill for it is
+        -- tried once after a walk, then dropped
+        W4 = WALKS
+        INBOX = { "R Nowhere2_C@5,5,5" }
+        for i = 1, 1800 do
+            if i % 100 == 1 then INBOX[#INBOX + 1] = "S Nowhere_C@1,2,3" end
+            tick(1.0)
+        end
+        BACK_W, REPLAY_LEFT = WALKS - W4, looted._test.ix().n_replay
+    """)
+    check(L.eval('LEFT') == 0, "all 300 refills are applied (%s left)" % L.eval('LEFT'))
+    check(L.eval('WAVE_WALKS') <= 3, "the wave walks the three container masters at most, not each container's class (%s walks)"
+          % L.eval('WAVE_WALKS'))
+    check(L.eval('MAXT') <= 5, "a few refills a frame, not the whole wave in one (max %s in one frame)" % L.eval('MAXT'))
+    check(L.eval('BY_ID'), "a container is in the table by its own id")
+    check(L.eval('TOUCH2') == 0 and L.eval('ENDED_WAITS'),
+          "an ended container leaves the table: a search for it waits, the old object untouched (%s)" % L.eval('TOUCH2'))
+    check(L.eval('LATE_OK') and L.eval('LATE_W') == 0,
+          "a container that came after the walk is found without a walk (%s, %s walks)" % (L.eval('LATE_OK'), L.eval('LATE_W')))
+    check(L.eval('WAITING') and L.eval('GONE_W') <= 3,
+          "one that isn't here waits; its retries for a minute walk the three masters once at most (%s walks)"
+          % L.eval('GONE_W'))
+    check(L.eval('PASS_FRAMES') >= 20 and L.eval('RELOAD_OK') and L.eval('RELOAD_W') == 0,
+          "after a world load the table is read again over %s frames (no walk: the lists are kept), then the search lands"
+          % L.eval('PASS_FRAMES'))
+    check(L.eval('RELOAD_TOUCH') == 0, "a container that ended while the table was read is never touched (%s)"
+          % L.eval('RELOAD_TOUCH'))
+    check(L.eval('HID_AT') is not None and L.eval('HID_AT') <= 120,
+          "containers BeginPlay never brought: the search and the refill land after the walk a miss asks for (%s s)"
+          % L.eval('HID_AT'))
+    check(L.eval('HID_O_OK'), "a search that came after a missed refill stands (the refill isn't replayed over it)")
+    check(L.eval('HID_GAP') == 60, "a walk that found containers keeps the next one a minute away (%s s)" % L.eval('HID_GAP'))
+    check(0 < L.eval('BACK_W') <= 15,   # (60+120+240+480+960 s: 5 walks of the three masters at most)
+          "a miss that never resolves: %s walks in 30 min (each walk that finds nothing doubles the wait; 60 s each: 90)"
+          % L.eval('BACK_W'))
+    check(L.eval('REPLAY_LEFT') == 0, "a refill for a container not here is tried once after a walk, then dropped (%s left)"
+          % L.eval('REPLAY_LEFT'))
 
 
 def radio_screen_opens_the_songs_folder_and_reads_new_songs():
@@ -12293,12 +13411,15 @@ def load_split_hands_the_ai_to_the_guest():
                 corpse_radius = 15000, corpse_s = 300.0, host_near = 12000, quiet_radius = 6000 } } }
     """)
     # Host: the merged snapshot is unchanged (same Z/X lines as without the feature), and stops only while split.
-    L.execute('HOST = ME; LIST = { zombie("Near", 4000), zombie("Far", 9000) }; snap0 = zombies._host.tick(CFG, 0.1); snap0 = blobs_out.zkey; '
+    L.execute('HOST = ME; LIST = { zombie("Near", 4000), zombie("Far", 9000) }; '
+              'LIST[1].Mesh.RelativeScale3D = { X = 1.05, Y = 1.05, Z = 0.92 }; snap0 = zombies._host.tick(CFG, 0.1); snap0 = blobs_out.zkey; '
               'd = zombies.near_guest()')
     check(abs(L.eval('d') - 4000) < 1, "host: the nearest AI to the guest is known from the snapshot scan")
-    check(len([l for l in L.eval('snap0').split("\n") if l.startswith("Z ")]) == 2 and
-          len([l for l in L.eval('snap0').split("\n") if l.startswith("X ")]) == 2,
+    xs = [l for l in L.eval('snap0').split("\n") if l.startswith("X ")]
+    check(len([l for l in L.eval('snap0').split("\n") if l.startswith("Z ")]) == 2 and len(xs) == 2,
           "host merged: zombies and their looks (X lines) are sent in the key as before")
+    check(len([l for l in xs if l.endswith(" 1.050 0.920")]) == 1 and len([l for l in xs if len(l.split()) == 5]) == 1,
+          "host: a zombie's size goes after its X line's four numbers, none when it can't be read (%s)" % xs)
     L.execute('zombies._test.setup(CFG, "host"); zombies.set_split(true); blobs_out.zombies = nil; '
               'for i = 1, 20 do zombies._host.tick(CFG, 0.1) end')
     check(L.eval('blobs_out.zombies') is None, "host: no zombie snapshots while split")
@@ -13797,7 +14918,8 @@ def handheld_radio_makes_voice_a_walkie():
                 dist = function(a, b) return math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) end }
             local at = function(x) return { K2_GetActorLocation = function() return { X = x, Y = 0, Z = 0 } end } end
             PLAYER = at(0); PLAYER.BP_JigMultiplayer = COMP
-            package.loaded["mirror.game"] = { player = function() return PLAYER end }
+            KEYS = {}
+            package.loaded["mirror.game"] = { player = function() return PLAYER end, key_down = function(k) return KEYS[k] == true end }
             package.loaded["mirror.ghost"] = { get = function() return at(12000) end }
             package.loaded["mirror.jig"] = { count_of_item = function(c, da)
                 return (c == COMP and da == "/Game/Inventory/Items/DataAssets/Buildable/Special/DA_Radio.DA_Radio") and c.radios or 0 end }
@@ -13868,6 +14990,33 @@ def handheld_radio_makes_voice_a_walkie():
         tick(20)
         n = L.eval('WRITES')
         check(n >= 15, "voice on, a player walking: the distance still follows them (%d writes)" % n)
+        # push to talk is read from the game's input (the connector no longer reads the keyboard: antivirus, GitHub #3 / #7)
+        import re
+
+        def talk():
+            with open(path) as f:
+                m = re.search(r" talk (\d+)", f.read())
+            return int(m.group(1)) if m else None
+        t = tick()
+        check(talk() == 0, "voice on, V not held: talk 0 (%s)" % t)
+        check(L.eval('V1.tick(0.01)') is None, "voice on: no nap (the key is read every frame)")
+        L.execute('KEYS.V = true; V1.tick(0.01)')
+        n1 = talk()
+        check(n1 is not None and n1 > 0, "V pressed: written in the same frame, talk > 0 (%s)" % n1)
+        L.execute('V1.tick(0.01)')
+        check(talk() == n1, "held, the next frame: not written again yet (%s)" % talk())
+        L.execute('V1.tick(0.3)')
+        n2 = talk()
+        check(n2 is not None and n2 > n1, "held: the count goes up each write, so the connector sees it's still held (%s -> %s)" % (n1, n2))
+        L.execute('KEYS.V = nil; V1.tick(0.01)')
+        check(talk() == 0, "V let go: written in the same frame, talk 0 (%s)" % talk())
+        L.execute('KEYS.V = true; V1.tick(0.01)')
+        n3 = talk()
+        check(n3 is not None and n3 > n2, "pressed again: a new count, never one used before (%s after %s)" % (n3, n2))
+        L.execute('V1.toggle(); V1.tick(0.01)')
+        check(talk() == 0, "voice turned off while V is held: talk 0 (%s)" % talk())
+        check(isinstance(L.eval('V1.tick(0.01)'), (int, float)), "voice off: naps again")
+        L.execute('KEYS.V = nil')
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -14205,7 +15354,7 @@ def mods_switch_restart_and_match_the_host():
         shutil.rmtree(d, ignore_errors=True)
 
 
-for t in (fast_fire_asks_little_per_shot, player_damage_reaches_the_other_game,drops_pickup_reaches_every_guest,drops_rejoin_pairs_the_saved_pickups, drops_pile_pickups_take_only_their_own_item, loose_magazine_picked_up_by_both_at_once_is_kept_once,corpse_looted_at_the_same_moment_keeps_one_copy,corpse_partial_takes_at_the_same_moment_keep_the_total,same_moment_container_takes_keep_one_copy, same_moment_partial_takes_keep_the_total, refused_put_in_taken_back_tells_the_host_nothing,one_take_fires_both_removed_hooks_and_is_sent_once, item_used_out_of_a_container_is_a_take, player_rip_in_a_container_is_a_take, bench_output_made_on_a_guest_reaches_the_host, ui_no_room_removal_is_not_a_take, lights_come_back_on_a_respawned_ghost, perf_run_puts_the_outer_step_back, fs_write_is_whole_or_old, utf8_cut_never_splits_a_character, crumb_keeps_the_last_64_steps,unanswered_join_keeps_the_friends_list, coop_tab_in_a_realm_has_nothing_of_it, bag_put_back_after_a_take_reaches_the_host, container_class_checks_are_cached, stacking_moves_reach_the_other_game, loot_take_for_a_container_the_host_lacks_is_kept, loot_kept_changes_outlast_the_session,car_trunks_go_by_the_cars_name, mods_switch_restart_and_match_the_host, loot_take_without_a_uid_pairing_finds_the_item, settings_pages_cycle_save_and_follow_the_host, handheld_radio_makes_voice_a_walkie, zombie_archetype_effects_reach_copies, group_split_host_decides_follow_and_ignores_followers, loot_open_shows_the_hosts_items_at_once, group_split_leader_and_follower_agree, vehicles_seat_four_players_by_slot, loot_asks_the_host_again_on_every_reopen, peers_give_every_player_their_own_copy, chat_and_voice_reach_every_player, reliable_events_survive_pauses_and_restarts, plain_events_skip_late_lines_and_bound_the_window, jig_probe_names_what_a_patch_removed, jig_price_follows_the_traders_table, find_by_id_reuses_the_object_it_found, tooltip_never_calls_into_null_objects, settlement_camps_follow_the_host, military_trader_follows_the_host, ice_cream_trader_follows_the_host, role_switch_reads_nothing_of_its_own_old_role, new_realm_character_gets_the_starting_kit, realm_takes_the_creators_difficulty, coop_guest_runs_the_hosts_world_settings, zombies_stop_at_arms_length, human_copies_hold_the_hosts_weapon, hounds_bark_when_they_come_for_you, airdrops_follow_the_host, event_sites_follow_the_host, a_guest_keeps_the_site_classes_its_failed_spawners_held, a_destroyed_sites_address_can_come_back_as_a_new_site, posepack_recovers_lost_packets, link_blob_comes_back_after_reset, a_player_in_the_game_menu_is_not_a_frozen_game, link_restart_puts_the_games_blobs_again, link_keeps_putting_the_hello, bridge_alive_reads_the_lobby_time_not_a_name, lobby_update_line_says_who_installs_it, update_popup_tells_a_launcher_install_to_use_the_launcher, menu_restarts_a_stopped_bridge_out_of_coop, clockmap_quiet_places_without_stats, util_game_loop_runs_on_the_game_thread_loop, util_null_objects_are_invalid,
+for t in (fast_fire_asks_little_per_shot, own_lasers_run_once_a_frame_and_check_lit_ones_first, player_damage_reaches_the_other_game,drops_pickup_reaches_every_guest,drops_rejoin_pairs_the_saved_pickups, drops_pile_pickups_take_only_their_own_item, loose_magazine_picked_up_by_both_at_once_is_kept_once,corpse_looted_at_the_same_moment_keeps_one_copy,corpse_partial_takes_at_the_same_moment_keep_the_total,same_moment_container_takes_keep_one_copy, same_moment_partial_takes_keep_the_total, refused_put_in_taken_back_tells_the_host_nothing,one_take_fires_both_removed_hooks_and_is_sent_once, item_used_out_of_a_container_is_a_take, player_rip_in_a_container_is_a_take, bench_output_made_on_a_guest_reaches_the_host, ui_no_room_removal_is_not_a_take, lights_come_back_on_a_respawned_ghost, perf_run_puts_the_outer_step_back, fs_write_is_whole_or_old, utf8_cut_never_splits_a_character, crumb_keeps_the_last_64_steps,unanswered_join_keeps_the_friends_list, coop_tab_in_a_realm_has_nothing_of_it, bag_put_back_after_a_take_reaches_the_host, container_class_checks_are_cached, stacking_moves_reach_the_other_game, loot_take_for_a_container_the_host_lacks_is_kept, loot_kept_changes_outlast_the_session,car_trunks_go_by_the_cars_name, mods_switch_restart_and_match_the_host, loot_take_without_a_uid_pairing_finds_the_item, settings_pages_cycle_save_and_follow_the_host, handheld_radio_makes_voice_a_walkie, zombie_archetype_effects_reach_copies, group_split_host_decides_follow_and_ignores_followers, loot_open_shows_the_hosts_items_at_once, group_split_leader_and_follower_agree, vehicles_seat_four_players_by_slot, loot_asks_the_host_again_on_every_reopen, peers_give_every_player_their_own_copy, chat_and_voice_reach_every_player, reliable_events_survive_pauses_and_restarts, plain_events_skip_late_lines_and_bound_the_window, jig_probe_names_what_a_patch_removed, jig_price_follows_the_traders_table, find_by_id_reuses_the_object_it_found, tooltip_never_calls_into_null_objects, settlement_camps_follow_the_host, military_trader_follows_the_host, ice_cream_trader_follows_the_host, role_switch_reads_nothing_of_its_own_old_role, new_realm_character_gets_the_starting_kit, realm_takes_the_creators_difficulty, coop_guest_runs_the_hosts_world_settings, zombies_stop_at_arms_length, human_copies_hold_the_hosts_weapon, hounds_bark_when_they_come_for_you, airdrops_follow_the_host, event_sites_follow_the_host, a_guest_keeps_the_site_classes_its_failed_spawners_held, a_destroyed_sites_address_can_come_back_as_a_new_site, posepack_recovers_lost_packets, link_blob_comes_back_after_reset, a_player_in_the_game_menu_is_not_a_frozen_game, link_restart_puts_the_games_blobs_again, link_keeps_putting_the_hello, bridge_alive_reads_the_lobby_time_not_a_name, lobby_update_line_says_who_installs_it, update_popup_tells_a_launcher_install_to_use_the_launcher, menu_restarts_a_stopped_bridge_out_of_coop, clockmap_quiet_places_without_stats, util_game_loop_runs_on_the_game_thread_loop, util_null_objects_are_invalid,
           jig_stats_copy_the_asset_defaults, weapon_slots_get_their_stats, tactical_reads_only_lights_the_class_has, host_rules_and_mod_list_survive_a_full_disk,
           vehicles_keep_this_worlds_fuel, car_dashboard_follows_the_tank, car_horn_reaches_the_other_game, raiders_can_hit_the_guests_ghost, harvest_uses_up_nodes_once, zombie_spawn_pins_hold_or_refuse,
           zombie_copies_take_the_hosts_look,
@@ -14213,23 +15362,26 @@ for t in (fast_fire_asks_little_per_shot, player_damage_reaches_the_other_game,d
           animgate_runs_waiting_calls_once_animation_is_on_the_game_thread,
           copy_radiation_is_taken_back, nests_keep_real_health, horde_beacon_runs_only_on_the_host, goto_and_bring_move_only_your_own_player, backpack_tooltip_reads_the_item_once, foreach_keeps_temporary_arrays_alive, backpack_names_travel_with_the_item, beds_get_a_rename_row_and_shared_names,
           ghost_swims_without_its_own_water_detection, a_player_sitting_down_sits_on_the_other_screen, all_players_must_sleep_before_the_night_is_skipped, sleeping_screen_stays_until_everyone_sleeps, door_code_locks_keep_other_players_out_until_they_type_it, vehicle_claims_keep_other_players_out_of_a_locked_car, ghost_stands_on_cars_but_never_pushes_them,zombies_go_after_the_ghost_again_after_a_save, a_ghost_the_game_removed_is_let_go_and_made_again, a_ghost_destroyed_for_a_save_is_never_touched_again, zombie_loot_tables_are_all_looked_up_and_misses_stay_few, missing_zombie_loot_tables_are_asked_of_the_game_without_a_load_from_lua, a_host_zombie_hit_reaches_a_guest_with_three_players, the_ghost_keeps_no_medical_bite_or_radiation_hit, audio_spatializes_and_shares_without_echo,
-          throws_and_mines_reach_the_other_game, map_pings_reach_the_other_game, police_shutter_and_hangar_gates_open_on_both_games, keycard_doors_open_on_both_games, doors_of_one_master_are_found_in_one_walk, doors_forget_the_old_world_at_a_load, a_death_drops_our_widgets_before_the_gc, refused_realm_join_disarms_the_realm, horde_rewards_reach_the_other_game, loose_magazine_rounds_reach_the_picker, a_picked_up_items_address_can_come_back_as_a_new_drop, loose_magazine_picked_up_without_hooks_still_gets_its_rounds, ground_weapon_attachments_reach_the_other_game, ground_weapon_parts_changed_by_both_at_once_keep_both_changes, ghost_gun_in_hand_is_known, ghost_wears_its_players_face_beard_and_tattoos, ghost_look_is_applied_over_frames, missing_zombie_looks_get_loaded,
+          throws_and_mines_reach_the_other_game, map_pings_reach_the_other_game, police_shutter_and_hangar_gates_open_on_both_games, garage_and_bunker_garage_doors_open_on_both_games, keycard_doors_open_on_both_games, doors_of_one_master_are_found_in_one_walk, doors_forget_the_old_world_at_a_load, a_death_drops_our_widgets_before_the_gc, refused_realm_join_disarms_the_realm, horde_rewards_reach_the_other_game, loose_magazine_rounds_reach_the_picker, a_picked_up_items_address_can_come_back_as_a_new_drop, loose_magazine_picked_up_without_hooks_still_gets_its_rounds, ground_weapon_attachments_reach_the_other_game, ground_weapon_parts_changed_by_both_at_once_keep_both_changes, ghost_gun_in_hand_is_known, ghost_wears_its_players_face_beard_and_tattoos, ghost_look_is_applied_over_frames, missing_zombie_looks_get_loaded,
           random_and_debug_weather_is_shared,
           trader_stock_is_the_hosts, instances_walk_once_then_follow_beginplay, grouped_classes_share_one_walk, walk_skip_is_measured_after_a_load, unloaded_tracked_classes_cost_few_lookups,
           a_new_class_spreads_its_lookups_and_walk, power_scans_a_class_again_until_it_is_walked, the_lab_generator_runs_on_both_games,
           radio_screen_opens_the_songs_folder_and_reads_new_songs, radio_button_goes_in_the_new_radio_screens_row,
           fs_lists_the_names_of_files_and_folders_in_a_folder,
-          searched_containers_show_looted_for_everyone,
+          searched_containers_show_looted_for_everyone, looted_refill_wave_is_spread_and_walks_once,
           a_lethal_hit_in_coop_downs_the_player_until_revived_given_up_or_bled_out,
+          a_teammate_can_be_treated_with_a_medical_item,
           the_glider_opens_flies_and_shows_on_the_other_screen, the_glider_mod_flies_on_its_own, the_hang_glider_is_made_at_the_workbench,
+          the_double_drum_goes_on_the_gun_list_only_once_kept,
           the_other_players_radiation_and_eating_stay_theirs,
           link_reads_only_blobs_the_index_says_changed, corpse_loot_reaches_every_player, host_settled_corpses_cost_almost_nothing, zombie_sync_sends_changes_and_makes_little_garbage, zombie_sync_changes_between_keys_reach_the_guest,
           human_corpses_get_their_inventory_made_first, the_nuke_goes_off_on_both_screens,
           the_host_can_switch_the_debug_menu_off_for_everyone, a_realm_plays_by_its_owners_rules,
           the_message_of_the_day_shows_once_in_a_world_and_on_the_main_menu, a_new_ghost_leaves_no_name_tag_behind,
+          the_name_tag_has_a_health_bar_and_nothing_else, the_treat_menu_is_the_games_radial_with_my_items,
           an_ended_zombie_is_never_read_from_the_zombie_list, a_copy_the_game_keeps_removing_is_held_back,
           reshade_follows_the_syncfx_switch,
-          standing_hooks_skip_the_lookup, standing_hook_checks_make_no_garbage, hook_lookups_share_one_budget, find_remembers_misses, a_corpse_put_in_is_sent_again_after_the_item_left_and_marks_dont_pile_up, find_by_id_never_keeps_a_neighbour_for_the_one_meant, a_handler_made_again_replaces_its_hook_instead_of_adding_one, a_put_back_while_the_host_lacks_the_container_is_kept_not_lost, loot_tables_stay_small_and_a_recent_echo_survives_the_prune, container_items_keep_their_cell_and_rotation, loot_skips_containers_gone_since_listed, bags_are_never_consumed_and_twin_grids_are_counted,
+          standing_hooks_skip_the_lookup, standing_hook_checks_make_no_garbage, hook_lookups_share_one_budget, find_remembers_misses, a_corpse_put_in_is_sent_again_after_the_item_left_and_marks_dont_pile_up, a_guests_crossbow_bolt_in_a_zombie_reaches_the_host, find_by_id_never_keeps_a_neighbour_for_the_one_meant, a_handler_made_again_replaces_its_hook_instead_of_adding_one, a_put_back_while_the_host_lacks_the_container_is_kept_not_lost, loot_tables_stay_small_and_a_recent_echo_survives_the_prune, container_items_keep_their_cell_and_rotation, loot_skips_containers_gone_since_listed, bags_are_never_consumed_and_twin_grids_are_counted,
           a_turret_switched_off_is_off_for_everyone, a_tow_hitch_is_made_on_every_game, start_with_gps_gives_one_on_entry_and_after_death,a_teleport_landing_lets_off_the_first_hits, load_split_waits_after_a_respawn_and_for_a_teleport, load_split_switches_only_when_both_agree, load_split_hands_the_ai_to_the_guest, a_looping_reload_stops_on_the_other_game,
           loot_first_open_never_undoes_a_take_the_host_has_not_acked, loot_first_open_takes_over_an_older_list_without_takes,
           twin_compartments_are_merged_into_one, the_body_limit_removes_the_oldest_bodies_on_both_screens,

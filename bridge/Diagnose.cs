@@ -83,7 +83,10 @@ namespace SurrounSyncShared
             return s.Length > 170 ? s.Substring(0, 170) : s;
         }
 
-        public static Diagnosis Run(string win64, string local)
+        public static Diagnosis Run(string win64, string local) { return Run(win64, local, null); }
+
+        // partners: the other players' logs fetched for this report (Report.Create); only what the report holds is said
+        public static Diagnosis Run(string win64, string local, IList<KeyValuePair<string, string>> partners)
         {
             var sw = Stopwatch.StartNew();
             var d = new Diagnosis();
@@ -141,6 +144,7 @@ namespace SurrounSyncShared
             }
             else if (crash != null) d.Context.Add("Newest game crash: " + crashAt.ToString("yyyy-MM-dd HH:mm") + " - older than " + CrashWindowHours + " h, not part of this report's findings.");
             Hangs(d, local);
+            SlowDisk(d, local);
             Install(win64, d);
             Timeline(d, runLines);
 
@@ -157,9 +161,17 @@ namespace SurrounSyncShared
             // most severe first; at equal severity a crash leads (it's what the player noticed), then the most frequent
             d.Findings.Sort((a, b) => Rank(b.Severity) != Rank(a.Severity) ? Rank(b.Severity) - Rank(a.Severity)
                 : IsCrash(b) != IsCrash(a) ? (IsCrash(b) ? 1 : -1) : b.Count - a.Count);
+            var got = new List<string>(); var none = new List<string>();
+            if (partners != null) foreach (var p in partners) (p.Value != null ? got : none).Add(Scrub(p.Key));
             if (d.Role == "?") d.Missing.Add("Couldn't tell whether this player was the host or the guest (no co-op session in the log).");
-            else d.Missing.Add("Only this player's (" + d.Role + ") files are in this report - a report from the other player"
-                               + (d.Peer != "" ? " (" + d.Peer + ")" : "") + " shows their side of the same moment.");
+            if (got.Count > 0)
+                d.Missing.Add("The recent SurrounSync log of " + string.Join(", ", got.ToArray()) + " is in this report (partner folder); "
+                              + "their game, connector and crash files are not - a report from them adds those.");
+            else if (d.Role != "?")
+                d.Missing.Add("Only this player's (" + d.Role + ") files are in this report - a report from the other player"
+                              + (d.Peer != "" ? " (" + d.Peer + ")" : "") + " shows their side of the same moment.");
+            if (none.Count > 0)
+                d.Missing.Add("Asked " + string.Join(", ", none.ToArray()) + " for their SurrounSync log over the link: no answer in time.");
             sw.Stop();
             d.Ms = sw.ElapsedMilliseconds;
             return d;
@@ -167,7 +179,7 @@ namespace SurrounSyncShared
 
         static bool IsCrash(Finding f) { return f.Category.StartsWith("Crash") || f.Category == "Freeze"; }
 
-        // Freezes the bridge's game watch caught (GameWatch: dumps + notes in the hangs folder, "watch:" lines in the
+        // Freezes the bridge's game watch caught (GameWatch: notes in the hangs folder, "watch:" lines in the
         // connector log) - a frozen game writes no crash report of its own.
         static void Hangs(Diagnosis d, string local)
         {
@@ -190,7 +202,7 @@ namespace SurrounSyncShared
             if (notes.Count == 0 && stalls.Count == 0) return;
             notes.Sort();
             // the first seconds after the game starts (UE4SS, the mods' start-up, the main menu's load): a short stall
-            // there is the game starting, not a freeze; one of 8 s+ is a slow start (its dump still goes in the report)
+            // there is the game starting, not a freeze; one of 8 s+ is a slow start (its note still goes in the report)
             stalls.RemoveAll(s => s.Contains(GameWatch.WhileStarting));
             var starts = notes.FindAll(n => n.Contains(GameWatch.WhileStarting));
             notes.RemoveAll(n => n.Contains(GameWatch.WhileStarting));
@@ -203,8 +215,8 @@ namespace SurrounSyncShared
                     What = "The game didn't respond for 8 s or more while it started (before or while the main menu loaded).",
                     Affects = "Only the game's start.",
                     Cause = "Starting the game, UE4SS and its mods holds the game until the main menu is up; slow disks, low memory or a fresh antivirus scan make it longer.",
-                    PlayerTry = "Nothing needed if it carried on. If it never gets to the menu, see the dump in hang/.",
-                    DevLook = "hang/*.txt ('while the game starts', mod step), hang/*.dmp, game/UE4SS.log (time between 'Starting Lua mod' lines).",
+                    PlayerTry = "Nothing needed if it carried on. If it never gets to the menu, send a bug report from the menu.",
+                    DevLook = "hang/*.txt ('while the game starts', mod step), game/UE4SS.log (time between 'Starting Lua mod' lines).",
                 };
                 foreach (var n in starts) fs.Evidence.Add(Trunc(n, 400));
                 d.Findings.Add(fs);
@@ -222,8 +234,8 @@ namespace SurrounSyncShared
                     What = "The game didn't respond for 8 s or more while it loaded a world (joining, leaving or a reload).",
                     Affects = "Only the loading screen.",
                     Cause = "Loading a world blocks the game until it's done; slow disks, low memory or a big save make it longer.",
-                    PlayerTry = "Nothing needed if it carried on. If it never finishes, see the dump in hang/.",
-                    DevLook = "hang/*.txt ('during a world load', mod step), hang/*.dmp.",
+                    PlayerTry = "Nothing needed if it carried on. If it never finishes, send a bug report from the menu.",
+                    DevLook = "hang/*.txt ('during a world load', mod step).",
                 };
                 foreach (var n in loads) fl.Evidence.Add(Trunc(n, 400));
                 d.Findings.Add(fl);
@@ -235,17 +247,58 @@ namespace SurrounSyncShared
                 Title = froze ? "The game froze" : "The game stopped responding for a while",
                 Category = "Freeze", Severity = froze ? "CRITICAL" : "MINOR", Confidence = "confirmed",
                 Count = froze ? notes.Count : stalls.Count,
-                What = froze ? "The game stopped responding for 8 s or more; SurrounSync's connector saved what every part of the game was doing."
+                What = froze ? "The game stopped responding for 8 s or more; SurrounSync's connector noted what its threads were using and the memory left."
                              : "The game stopped responding for a few seconds and then carried on.",
                 Affects = froze ? "The whole session for this player while frozen." : "A short freeze for this player.",
-                Cause = froze ? "The dump in hang/ shows the call the game was stuck in. 'busiest' = threads using CPU: one thread near 1000 ms is a loop; all near 0 is waiting (a deadlock, disk or memory)."
-                              : "Under 8 s, so no dump was taken: the mod's steps and log around the time show what ran (a big load, a save, low memory).",
-                PlayerTry = froze ? "If it freezes again, leave it frozen for 30 s before closing - a second snapshot shows whether it moves." : "",
-                DevLook = "hang/*.dmp (stacks: WinDbg/VS, game thread first), hang/*.txt (CPU per thread, memory), game/recent_mirror_steps*.txt (the mod's last 64 steps), windows/events.txt.",
+                Cause = froze ? "'busiest' = threads using CPU: one thread near 1000 ms is a loop; all near 0 is waiting (a deadlock, disk or memory). The mod's last steps show what it ran last."
+                              : "Under 8 s, so no note was taken: the mod's steps and log around the time show what ran (a big load, a save, low memory).",
+                PlayerTry = froze ? "If it freezes again, leave it frozen for 30 s before closing - a second note shows whether it moves." : "",
+                DevLook = "hang/*.txt (CPU per thread, memory), game/recent_mirror_steps*.txt (the mod's last 64 steps), windows/events.txt; reports before 1.1.4 also carry hang/*.dmp (stacks: WinDbg/VS).",
             };
             foreach (var n in notes) fd.Evidence.Add(Trunc(n, 400));
             for (int i = Math.Max(0, stalls.Count - 10); i < stalls.Count; i++) fd.Evidence.Add(Trunc(stalls[i], 300));
             d.Findings.Add(fd);
+        }
+
+        // The connector times its own small writes into the link folder (a line at most once a minute, 0.5 s+): Windows
+        // held the folder - an antivirus scanning every rewrite, or a disk busy with paging. The mod reads and writes the
+        // same folder on the game's own thread many times a second, so the game waits as long: in report 2026-12-02 each
+        // of the 55 such lines fell inside one of the game's own 0.3-19 s stalls (pose.send, z.host).
+        static readonly Regex SlowDiskRe = new Regex(@"slow disk: writing \S+ took (\d+) ms", RegexOptions.Compiled);
+        static void SlowDisk(Diagnosis d, string local)
+        {
+            var lines = new List<string>();
+            int worst = 0;
+            try
+            {
+                if (Directory.Exists(local))
+                    foreach (var f in Directory.GetFiles(local, "mirror_bridge*.log"))
+                        if ((DateTime.Now - File.GetLastWriteTime(f)).TotalHours <= CrashWindowHours)
+                        foreach (var line in (ReadText(f) ?? "").Split('\n'))
+                        {
+                            var m = SlowDiskRe.Match(line);
+                            if (!m.Success) continue;
+                            lines.Add(line.Trim());
+                            int ms;
+                            if (int.TryParse(m.Groups[1].Value, out ms) && ms > worst) worst = ms;
+                        }
+            }
+            catch (IOException e) { d.Missing.Add("Couldn't read the connector log for slow disk writes: " + e.Message); }
+            catch (UnauthorizedAccessException e) { d.Missing.Add("Couldn't read the connector log for slow disk writes: " + e.Message); }
+            if (lines.Count == 0) return;
+            var fs = new Finding
+            {
+                Title = "Windows held SurrounSync's files (antivirus or a busy disk)", Category = "Performance",
+                Severity = lines.Count >= 5 ? "ERROR" : "MINOR", Confidence = "likely", Count = lines.Count,
+                What = "Writing a small file in SurrounSync's folder took 0.5 s or more (worst " + worst + " ms), in "
+                       + lines.Count + " different minute(s).",
+                Affects = "The game freezes for about as long each time: the mod reads and writes these files on the game's own thread.",
+                Cause = "An antivirus scanning each change to the folder, or a disk busy with other work (low memory makes Windows page to disk).",
+                PlayerTry = "Add the folder %LOCALAPPDATA%\\SurrounDead to your antivirus's exclusions, and close programs that use a lot of memory or disk while playing.",
+                DevLook = "connector/mirror_bridge*.log 'slow disk' lines next to the game log's 'perf: pose.send took' / 'slow frame' lines at the same time.",
+            };
+            for (int i = Math.Max(0, lines.Count - 5); i < lines.Count; i++) fs.Evidence.Add(Trunc(lines[i], 300));
+            d.Findings.Add(fs);
         }
 
         // Every 5 s phase1 logs the link ("... peer_hb <s> peer_game alive|gone") and then the game data
@@ -912,11 +965,11 @@ namespace SurrounSyncShared
             sb.AppendLine(label + ": " + text);
         }
 
-        // Credentials, tokens, webhook addresses, e-mails and the Windows user name never leave the PC.
+        // Credentials, tokens (a webhook's among them: the long-token rule), e-mails and the Windows user name never
+        // leave the PC. (No pattern naming Discord webhooks: a stealer carries those, antivirus looks for it, GitHub #7.)
         public static string Scrub(string s)
         {
             if (string.IsNullOrEmpty(s)) return s;
-            s = Regex.Replace(s, @"https?://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "[webhook hidden]", RegexOptions.IgnoreCase);
             s = Regex.Replace(s, @"(?i)\b(password|passwd|pw|token|secret|api[_-]?key|auth|ticket)(\s*[=:]\s*|\s+)(?!set\b|cleared\b|hidden\b)[^\s,;""']+", "$1$2[hidden]");
             s = Regex.Replace(s, @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email hidden]");
             s = Regex.Replace(s, @"\b[A-Za-z0-9+/_-]{48,}={0,2}", "[long token hidden]");

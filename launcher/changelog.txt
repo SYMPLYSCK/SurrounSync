@@ -1,5 +1,7 @@
-1.1.3
-Fix for the crash when joining a host with a laptop bounty running
-Storage container names reach the other player through the game's own rename
-Bed, door and vehicle menu rows set their text the game's own way
-Everyone you play with needs 1.1.3 too
+1.2.0
+Patch up your teammates: hold H on a friend for a radial menu of your medical items
+Ready for SurrounDead 0.8.0c: zombie sizes, crossbow bolts and garage doors in sync
+Smoother games: container refills spread out, joins send about a quarter less data
+Your co-op character is copied to your Backups every 5 minutes and on every leave
+The connector no longer does the things that made antivirus flag 1.1.3
+Everyone you play with needs 1.2.0 too

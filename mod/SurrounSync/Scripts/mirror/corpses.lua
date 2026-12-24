@@ -557,6 +557,55 @@ function corpses.relay_add(z, uid)
     channel:send(add_line(id, uid, it, inside_s))
 end
 
+-- Game build 27632406: a crossbow bolt that hits a living AI goes into its inventory (BP_ProjectileArrow
+-- TryAddToInventory -> AddNewItemSomewhere, decompiled; it fires no JigMP_OnItemAdded). A guest's bolt went into
+-- the copy alone, and the host's list took it out once the body died: the bolt was gone. A copy a bolt hit is looked
+-- at in the next tick (a UE4SS hook can run after its function), and bolts it holds over the host's list for it
+-- go to the host as a put-in. (The other player's arrows shown here have no collision: throwables.lua.)
+local ARROW_ADD = "/Game/Inventory/Items/Other/ItemProjectiles/BP_ProjectileArrow.BP_ProjectileArrow_C:TryAddToInventory"
+local BOLT = "/Game/Inventory/Items/DataAssets/Attachments/Ammo/DA_BoltAmmo.DA_BoltAmmo"
+-- (stamp: a restarted game's put-ins never reuse the uids of its last run on a body still there)
+local bolts = { hit = {}, n = 0, stamp = string.format("%x", os.time() % 1048576) }
+local arrow_add_fn = function(self, Actor)
+    util.safe(function()
+        if role == "host" or not hooks_here() then return end
+        local z
+        pcall(function() z = Actor:get() end)
+        local id = util.valid(z) and zombies.copy_id_of(z)
+        if id then bolts.hit[id] = z end
+    end, "corpses.bolt_hit")
+end
+local function flush_bolts()
+    local hit = bolts.hit
+    bolts.hit = {}
+    for id, z in pairs(hit) do
+        local l, comp = lists[id], util.valid(z) and comp_of(z)
+        if not (l and comp) then
+            log.info("corpses: a bolt went into zombie " .. id .. "'s copy - " .. (comp and "no list from the host" or "no inventory")
+                .. " to count it by, kept here only")
+        else
+            local have = jig.count_of_item(comp, BOLT)
+            local extra = have - total_of(l.items, BOLT)
+            if extra > 0 then
+                local dx, dy = 0, 0
+                for _, it in ipairs(jig.contents_of(comp)) do
+                    if it.da == BOLT then
+                        dx, dy = it.dx or 0, it.dy or 0
+                        -- (a move of that stack inside the body is no put-in of its own)
+                        if it.uid and not was_added(id, it.uid) then mark_added(id, it.uid, BOLT) end
+                    end
+                end
+                bolts.n = bolts.n + 1
+                local uid = "bolt" .. bolts.stamp .. "." .. bolts.n
+                mark_added(id, uid, BOLT)
+                channel:send(add_line(id, uid, { da = BOLT, count = extra, dx = dx, dy = dy }, ""))
+                list_added(id, BOLT, extra, dx, dy, {}, "", have)
+                log.info(string.format("corpses: %d bolt(s) of mine went into zombie %d - telling the host", extra, id))
+            end
+        end
+    end
+end
+
 local function apply_add(id, uid, da, count, dx, dy, inside, place)
     if was_added(id, uid) then return end
     mark_added(id, uid, da, true)
@@ -590,6 +639,7 @@ function corpses.tick(dt)
             util.ensure_hook(cl .. ":JigMP_OnItemAdded", item_added_fn)
         end
         uiremove.ensure_hook()
+        if role ~= "host" then util.ensure_hook(ARROW_ADD, arrow_add_fn) end
         util.ensure_hook(JIG_COMP .. ":HandleLocalRequestConsumeItem", consume_req_fn)
         util.ensure_hook(PLAYER .. ":JigMP_OnItemConsumed", player_consumed_fn)
         if not shared() then
@@ -598,6 +648,7 @@ function corpses.tick(dt)
         end
     end
     if consume_q[1] or next(consumed_da) then util.safe(flush_consumed, "corpses.consumed") end
+    if next(bolts.hit) then util.safe(flush_bolts, "corpses.bolts") end
     util.safe(flush_takes, "corpses.takes")
     scan_in = scan_in - dt
     if scan_in <= 0 then

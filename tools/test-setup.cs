@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using SurrounSyncSetup;
 
 static class SetupTest
@@ -16,26 +18,25 @@ static class SetupTest
     }
     static void W(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)); File.WriteAllText(path, text); }
 
-    // one HTTP response on a local port: says Content-Length: length, sends only `send` bytes, then closes
-    static string Serve(int length, int send)
+    // a file's alternate data stream (the download mark is one): .NET's file API refuses "name:stream" paths
+    static class Ads
     {
-        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        l.Start();
-        int port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
-        new System.Threading.Thread(() =>
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] b, uint n, out uint done, IntPtr ov);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetFileAttributesW(string name);
+        public static bool Write(string stream, string text)
         {
-            using (var c = l.AcceptTcpClient())
-            using (var s = c.GetStream())
-            {
-                var buf = new byte[4096];
-                s.Read(buf, 0, buf.Length);
-                var head = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: " + length + "\r\nConnection: close\r\n\r\n");
-                s.Write(head, 0, head.Length);
-                s.Write(new byte[send], 0, send);
-            }
-            l.Stop();
-        }) { IsBackground = true }.Start();
-        return "http://127.0.0.1:" + port + "/SurrounSyncSetup.exe";
+            IntPtr h = CreateFileW(stream, 0x40000000, 0, IntPtr.Zero, 2, 0x80, IntPtr.Zero);   // GENERIC_WRITE, CREATE_ALWAYS
+            if (h == new IntPtr(-1)) return false;
+            var b = System.Text.Encoding.ASCII.GetBytes(text);
+            uint n;
+            bool ok = WriteFile(h, b, (uint)b.Length, out n, IntPtr.Zero);
+            CloseHandle(h);
+            return ok;
+        }
+        public static bool Exists(string stream) { return GetFileAttributesW(stream) != 0xFFFFFFFF; }
     }
 
     static int Main()
@@ -191,12 +192,35 @@ static class SetupTest
             File.WriteAllText(launcherRec, "not json {");
             Ok(!byL(game, "1.1.2"), "an unreadable record: not the launcher's");
 
-            // the updater: a download whose connection closes early is a failure, never a cut-off setup to run
-            string dl = Path.Combine(root, "dl.exe"), err;
-            Ok(!SurrounSyncShared.Release.Download(Serve(1000, 10), dl, null, out err) && err.Contains("cut off") && !File.Exists(dl),
-               "cut-off download fails and leaves no file (" + err + ")");
-            Ok(SurrounSyncShared.Release.Download(Serve(1000, 1000), dl, null, out err) && new FileInfo(dl).Length == 1000,
-               "complete download succeeds (" + err + ")");
+            // an exe left by a zip Windows unpacked keeps its download mark (Windows then asks before the game starts the
+            // bridge): the setup writes it again as a new file, the mark gone, without deleting the mark's stream itself
+            string marked = Path.Combine(root, "mark", "SurrounSyncBridge.exe"), mark = marked + ":Zone.Identifier";
+            W(marked, "MZ test");
+            Ok(Ads.Write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n") && Ads.Exists(mark), "a marked exe (the test gave it the mark)");
+            var fresh = typeof(Installer).GetMethod("Fresh", BindingFlags.NonPublic | BindingFlags.Static);
+            object notFresh = fresh.Invoke(null, new object[] { Path.GetDirectoryName(marked) });
+            Ok(!Ads.Exists(mark) && File.ReadAllText(marked) == "MZ test" && !File.Exists(marked + ".new") && notFresh == null,
+               "written again: the same exe, the mark gone, no copy left beside it, nothing to log");
+            // one in use (a connector still running): left as it was, no copy beside it, and named for the log
+            Ok(Ads.Write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n"), "marked again");
+            using (new FileStream(marked, FileMode.Open, FileAccess.Read, FileShare.None))
+                notFresh = fresh.Invoke(null, new object[] { Path.GetDirectoryName(marked) });
+            Ok(Ads.Exists(mark) && File.ReadAllText(marked) == "MZ test" && !File.Exists(marked + ".new") && (notFresh as string) == "SurrounSyncBridge.exe",
+               "in use: left as it was with its mark, no copy left, named for the log (" + notFresh + ")");
+            Ok(fresh.Invoke(null, new object[] { Path.GetDirectoryName(marked) }) == null && !Ads.Exists(mark), "free again: written again");
+
+            // the Start menu shortcuts, made through the shell's own shortcut object: read back, they open the setup
+            string lnk = Path.Combine(root, "SurrounSync Bug Report.lnk");
+            typeof(Installer).GetMethod("Shortcut", BindingFlags.NonPublic | BindingFlags.Static)
+                .Invoke(null, new object[] { lnk, marked, "--report", "Save a SurrounSync bug report on the desktop" });
+            var back = (IShellLinkW)new ShellLink();
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)back).Load(lnk, 0);
+            var sbPath = new System.Text.StringBuilder(260);
+            var sbArgs = new System.Text.StringBuilder(260);
+            back.GetPath(sbPath, sbPath.Capacity, IntPtr.Zero, 0);
+            back.GetArguments(sbArgs, sbArgs.Capacity);
+            Ok(File.Exists(lnk) && string.Equals(sbPath.ToString(), marked, StringComparison.OrdinalIgnoreCase) && sbArgs.ToString() == "--report",
+               "a shortcut: made, and it opens the setup with its arguments (" + sbPath + " " + sbArgs + ")");
             // the setup a GitHub release names is run: only this repo's own release files are taken
             if (SurrounSyncShared.Release.SourceUrl().StartsWith("https://api.github.com/"))
             {

@@ -519,6 +519,71 @@ def backups_spaces_and_guest_root(L, tmp):
           "a save name with spaces round-trips (take, list, verify)")
 
 
+def ue_file_backend(L):
+    """The engine's file functions (BlueprintFileUtils): UTF-8 paths, whatever the ANSI code page is."""
+    def u(p):
+        return p.decode("utf-8") if isinstance(p, bytes) else p
+
+    def guard(fn):
+        def run(*a):
+            try:
+                return fn(*[u(x) for x in a]) is not False
+            except OSError:
+                return False
+        return run
+    return L.table_from({
+        "exists": guard(lambda p: os.path.isfile(p)),
+        "dir_exists": guard(lambda p: os.path.isdir(p)),
+        "copy": guard(lambda dst, src: shutil.copyfile(src, dst)),
+        "move": guard(lambda dst, src: os.replace(src, dst)),
+        "delete": guard(lambda p: os.remove(p)),
+    })
+
+
+@test
+def backups_save_name_outside_ascii(L, tmp):
+    # report 2026-12-08: "no backup of città2 - Luca92 can't join (nothing to back up in città2)", every join. Lua's
+    # io/os read a path in the ANSI code page, the save's name comes from the game as UTF-8: such a path goes through
+    # the engine's file functions instead (here Python's, which take the UTF-8 name as the game does)
+    slot = "città2"
+    files = make_slot(tmp, slot)
+    L.globals().UEFILES = ue_file_backend(L)
+    L.execute('if savefs.set_file_backend then savefs.set_file_backend(UEFILES) end')
+    configure_backups(L, tmp)
+    r = L.eval('(function(s) return backups.take{ slot = s, reason = "before joining" } end)(...)', slot)
+    folder, why = r if isinstance(r, tuple) else (r, None)
+    check(folder is not None and why is None, "a save named %s is backed up (%s), not '%s' as in the report"
+          % (ascii(slot), folder, why))
+    bdir = os.path.join(broot(tmp), slot, folder or "?")
+    same = all(os.path.exists(os.path.join(bdir, os.path.basename(p))) and read(os.path.join(bdir, os.path.basename(p))) == data
+               for p, data in files.items())
+    check(same, "every file and both sidecars copied byte-exact")
+    check(first(L.eval('backups.verify(...)', slot, folder or "?")) is True, "...and the copy verifies")
+    p = os.path.join(saves(tmp), slot, "Player.sav")
+    ok = first(L.eval('savefs.write(...)', p, b"new player"))
+    check(ok is True and read(p) == b"new player", "a write into that save lands in it (%s)" % ok)
+    check(not any(n.endswith((".mirror-new", ".mirror-old")) for n in os.listdir(os.path.dirname(p))),
+          "...with no temp copies left beside it")
+    check(L.eval('savefs.exists(...)', p) is True and L.eval('savefs.exists(...)', p + "x") is False, "exists tells which is there")
+    check(L.eval('savefs.dir_exists(...)', os.path.dirname(p)) is True, "the save's folder is found")
+    check(L.eval('savefs.remove(...)', p) is True and not os.path.exists(p), "remove takes the file away")
+    # Sentinel R3: a sidecar sits in the ASCII SaveGames folder, where io.open(.., "wb") on the UTF-8 name made a
+    # garbled file instead of failing, and the real sidecar was moved aside and deleted - write and write_set both
+    side = os.path.join(saves(tmp), slot + "_SDQuests.sav")
+    ok = first(L.eval('savefs.write(...)', side, b"quests 2"))
+    check(ok is True and read(side) == b"quests 2", "a write of the save's quest sidecar lands in it (%s)" % ok)
+    ok = first(L.eval('(function(p, q) return savefs.write_set{ { path = p, data = "quests 3" }, '
+                      '{ path = q, data = "player 3" } } end)(...)', side, p))
+    check(ok is True and read(side) == b"quests 3" and read(p) == b"player 3",
+          "a set of the sidecar + a file in the save lands whole (%s)" % ok)
+    odd = sorted(n for n in os.listdir(saves(tmp)) if n.startswith("citt") and not n.startswith(slot))
+    check(not odd, "no garbled names beside the save (%s)" % [ascii(n) for n in odd])
+    check(not [n for n in os.listdir(saves(tmp)) if n.endswith((".mirror-new", ".mirror-old", "mirror-saveset.txt"))],
+          "no temp copies or journal left in SaveGames")
+    left = [n for n in os.listdir(os.environ.get("TEMP", ".")) if n.startswith("SurrounSync_io_")]
+    check(not left, "no scratch files left in TEMP (%s)" % left)
+
+
 @test
 def backups_failing_file_call(L, tmp):
     make_slot(tmp, "S1")
@@ -1491,6 +1556,48 @@ def session_main_menu_while_joined_goes_home(L, tmp):
     check(L.eval('require("mirror.slotguard").log_read()') is None, "session log closed")
     check(not os.path.exists(os.path.join(saves(tmp), COOP, "Player.sav")), "co-op save purged")
     check(L.eval('CURRENT') == "S1", "Continue points at the own save (%s)" % L.eval('CURRENT'))
+
+
+def cache_own_player(L):
+    """EMS's cache holds the own save's PlayerInfo from before the join; ResetCustomSave calls are recorded"""
+    L.execute('''
+        local function save(name) return { name = name, IsValid = function() return true end } end
+        local entries = { { k = "PlayerInfo@cso@S1", o = save("own") }, { k = "PlayerInfo@cso@''' + COOP + '''", o = save("coop") },
+                          { k = "General@cso@S1", o = save("general") } }
+        EMSOBJ.CachedCustomSaves = { ForEach = function(_, fn)
+            for _, e in ipairs(entries) do fn(e.k, { get = function() return e.o end }) end
+        end }
+        RESETS = {}
+        EMSLIB.ResetCustomSave = function(_, ctx, obj, kind) RESETS[#RESETS + 1] = { name = obj.name, kind = kind, ctx = ctx } end''')
+
+
+@test
+def session_main_menu_exit_clears_own_cached_player(L, tmp):
+    """report 2026-12-14: a guest who left through the pause menu's MAIN MENU loaded the own save with the pre-join
+    character (EMS's cached PlayerInfo, not the copied file), and the next save wrote it over the co-op one"""
+    menu_session(L, tmp)
+    cache_own_player(L)
+    L.execute('GAME_SAVE()')
+    L.execute(MENU_LOAD)
+    L.execute(MENU_LOADED)
+    L.execute('TICK(8)')
+    check(L.eval('session.state()') == "idle", "left the session at the main menu (%s)" % L.eval('session.state()'))
+    check(L.eval('#RESETS') == 1 and L.eval('RESETS[1].name') == "own" and L.eval('RESETS[1].kind') == 1,
+          "the own save's cached PlayerInfo is cleared (ClearMemory) (%s)" % L.eval('#RESETS'))
+    check(L.eval('RESETS[1].ctx == GI') is True, "the game instance is the context at the menu")
+
+
+@test
+def session_load_menu_exit_clears_own_cached_player(L, tmp):
+    """the game's Load menu picked the own save while joined: that load must read the copied co-op character"""
+    menu_session(L, tmp)
+    cache_own_player(L)
+    L.execute('GAME_SAVE()')
+    L.execute('CURRENT = "S1"; session.on_load_level()')
+    check(L.eval('#RESETS') == 1 and L.eval('RESETS[1].name') == "own" and L.eval('RESETS[1].kind') == 1,
+          "the own save's cached PlayerInfo is cleared before the game's load reads it (%s)" % L.eval('#RESETS'))
+    check(read(os.path.join(saves(tmp), "S1", "Player.sav")).startswith(b"EMSH Player.sav of " + COOP.encode()),
+          "the file that load reads is the co-op character")
 
 
 @test
@@ -3307,6 +3414,199 @@ def page_picks_newest_five_and_pinned(L, tmp):
     check(few == 9, "fewer than the limit: all of them, the pinned one not twice")
 
 
+@test
+def page_shows_two_character_copies_at_most(L, tmp):
+    """A co-op evening's character copies don't push the save's own copies off the BACKUPS page."""
+    def pick(build, n=5):
+        return L.eval('(function() local list = {} ' + build + ' local r = {} '
+                      'for i, e in ipairs(require("mirror.menu_backups").pick(list, ' + str(n) + ')) do r[i] = e.folder end '
+                      'return table.concat(r, " ") end)()')
+    got = pick('for i = 1, 4 do list[#list + 1] = { folder = "live" .. i, kind = "live" } end '
+               'for i = 1, 6 do list[#list + 1] = { folder = "copy" .. i, kind = "full", pinned = i == 6 } end')
+    check(got == "live1 live2 copy1 copy2 copy3 copy6", "the 2 newest character copies, the 3 newest copies, the pinned one (%s)" % got)
+    got = pick('for i = 1, 8 do list[#list + 1] = { folder = "live" .. i, kind = "live" } end '
+               'list[#list + 1] = { folder = "copy1", kind = "full", pinned = true }')
+    check(got == "live1 live2 live3 live4 copy1", "few copies of the save: character copies fill the rows (%s)" % got)
+    got = pick('list = { { folder = "c1", kind = "full" }, { folder = "l1", kind = "live" }, { folder = "c2", kind = "full" }, '
+               '{ folder = "l2", kind = "live" }, { folder = "l3", kind = "live" }, { folder = "c3", kind = "full", pinned = true } }')
+    check(got == "c1 l1 c2 l2 c3", "newest first as listed, the pinned one not twice (%s)" % got)
+
+
+LIVE_TICK = '''function LIVE(n, dt)
+    for _ = 1, n do TICK(1, dt or 0.5); require("mirror.charsnap").tick(dt or 0.5) end
+end'''
+
+
+def live_folders(L, slot="S1"):
+    return [e for e in listing(L, slot) if e["kind"] == "live"]
+
+
+@test
+def backups_live_copies_have_their_own_pool(L, tmp):
+    """Co-op character copies (kind live) are pruned in their own pool: a long co-op session never pushes the save's
+    own copies out, the newest character copies stay, and the one a restore waits for is kept."""
+    make_slot(tmp, "S1")
+    make_slot(tmp, COOP, tag=b"coop", world=False)
+    L.execute('local d = ... ; backups = require("mirror.backups"); '
+              'backups.configure{ saves_dir = d, kept = 3, kept_live = 2, version = "0.7.0" }', saves(tmp))
+    fixed_clock(L)
+    full = []
+    for i in range(4):
+        bump(tmp, "S1", i); full.append(take(L, "S1"))
+    live = []
+    for i in range(5):
+        write(os.path.join(saves(tmp), COOP, "Player.sav"), EMSH + b"coop char %d" % i)
+        live.append(take(L, "S1", reason="co-op character, playing", kind="live", frm=COOP))
+    lst = listing(L, "S1")
+    kept_full = [e["folder"] for e in lst if e["kind"] == "full"]
+    check(sorted(kept_full) == sorted(full), "every copy of the save is still there after 5 character copies (%s)" % kept_full)
+    kept_live = [e["folder"] for e in lst if e["kind"] == "live"]
+    check(kept_live == [live[4], live[3]], "the newest 2 character copies are kept, newest first (%s)" % kept_live)
+    d = os.path.join(broot(tmp), "S1")
+    on_disk = sorted(x for x in os.listdir(d) if os.path.isdir(os.path.join(d, x)))
+    check(on_disk == sorted(kept_full + kept_live), "pruned character copies are gone from disk too (%s)" % on_disk)
+    m = manifest_text(tmp, "S1", live[4])
+    check("kind=live" in m and "pinned=0" in m and "file S1_SDQuests.sav" in m and "Level.sav" not in m,
+          "a character copy: the player files + sidecars under the own save's names, no world, not pinned")
+    L.eval('backups.request_restore(...)', "S1", live[3])
+    write(os.path.join(saves(tmp), COOP, "Player.sav"), EMSH + b"coop char 5")
+    take(L, "S1", reason="co-op character, playing", kind="live", frm=COOP)
+    check(live[3] in [e["folder"] for e in listing(L, "S1")], "the character copy a restore waits for is never pruned")
+    make_slot(tmp, "S2")
+    s2 = take(L, "S2", reason="co-op character, leaving", kind="live", frm=COOP)
+    check("pinned=0" in manifest_text(tmp, "S2", s2), "a character copy is never a save's pinned first copy")
+
+
+@test
+def session_keeps_coop_character_copies_while_joined(L, tmp):
+    """Every few minutes while joined (save.live_backup_minutes), between saves, the co-op character goes into the own
+    save's Backups; a twin of the newest copy is not made again, a save in progress is waited for."""
+    joined_session(L, tmp)
+    L.execute(LIVE_TICK)
+    L.execute('CFG.save.live_backup_minutes = 0.05; require("mirror.charsnap").configure(CFG)')   # every 3 s
+    own_player = read(os.path.join(saves(tmp), "S1", "Player.sav"))
+    L.execute('GAME_SAVE(); SAVING = 1000000')
+    L.execute('LIVE(20)')
+    check(live_folders(L) == [], "nothing while the game saves (10 s of a save that runs on)")
+    L.execute('SAVING = 0; LIVE(12)')
+    lst = live_folders(L)
+    coop_player = read(os.path.join(saves(tmp), COOP, "Player.sav"))
+    check(len(lst) == 1 and lst[0]["reason"] == "co-op character, playing", "one copy once the save is done (%s)" % lst)
+    bdir = os.path.join(broot(tmp), "S1", lst[0]["folder"] if lst else "?")
+    check(os.path.isdir(bdir) and read(os.path.join(bdir, "Player.sav")) == coop_player
+          and read(os.path.join(bdir, "S1_SDQuests.sav")) == read(os.path.join(saves(tmp), COOP + "_SDQuests.sav")),
+          "it holds the co-op character as saved, its sidecars under the own save's names")
+    L.execute('LIVE(30)')
+    check(len(live_folders(L)) == 1, "the same character again: no second copy")
+    L.execute('GAME_SAVE(); LIVE(30)')
+    check(len(live_folders(L)) == 2, "a later save's character: a second copy (%d)" % len(live_folders(L)))
+    check(read(os.path.join(saves(tmp), "S1", "Player.sav")) == own_player, "the own save itself is not written while joined")
+    L.execute('CFG.save.live_backup_minutes = 0; require("mirror.charsnap").configure(CFG); GAME_SAVE(); LIVE(30)')
+    check(len(live_folders(L)) == 2, "live_backup_minutes = 0: no copies while playing")
+
+
+@test
+def session_leave_keeps_the_coop_character_in_backups(L, tmp):
+    """Report 2026-12-14: a leave that went wrong lost the co-op character - the co-op save was emptied and no backup
+    held it. Going home keeps it in Backups now, and a restore of that copy puts it back into the own save (only the
+    character: the own world stays as it is)."""
+    before = joined_session(L, tmp)
+    L.execute('GAME_SAVE()')
+    L.execute('session.request_toggle()')
+    L.execute('TICK(6)')
+    home = snapshot(tmp, "S1")
+    check(L.eval('session.state()') == "idle" and home["Player.sav"] != before["Player.sav"], "(setup) went home with the co-op character")
+    lst = live_folders(L)
+    check(len(lst) == 1 and lst[0]["reason"] == "co-op character, leaving", "going home kept the co-op character (%s)" % lst)
+    bdir = os.path.join(broot(tmp), "S1", lst[0]["folder"] if lst else "?")
+    check(os.path.isdir(bdir) and read(os.path.join(bdir, "Player.sav")) == home["Player.sav"], "...the one that went home")
+    L.execute('TICK(30)')   # (moved home: the session log closes, a restore may run)
+    check(L.eval('require("mirror.slotguard").log_read()') is None, "(setup) the session is closed")
+    # the loss: the pre-join character written over it again
+    write(os.path.join(saves(tmp), "S1", "Player.sav"), before["Player.sav"])
+    write(os.path.join(saves(tmp), "S1_SDQuests.sav"), before["_SDQuests.sav"])
+    lost = snapshot(tmp, "S1")
+    r = L.eval('(function(...) return { require("mirror.slotguard").apply_restore(...) } end)(...)', "S1", lst[0]["folder"] if lst else "?")
+    now = snapshot(tmp, "S1")
+    check(r[1] is True and now["Player.sav"] == home["Player.sav"] and now["_SDQuests.sav"] == home["_SDQuests.sav"],
+          "restoring that copy brings the co-op character back (%s)" % (r[2],))
+    check(all(now[k] == lost[k] for k in ("Level.sav", "General.sav", "Difficulties.sav", "Slot.sav", "Thumb.sav")),
+          "...and leaves the own world as it was")
+
+
+@test
+def restoring_a_coop_character_copy_puts_back_home_and_bed(L, tmp):
+    """Sentinel R6: a co-op character copy stands in the friend's world, with the friend's bed while there. Restored
+    as it was, the player came back there in the own world; the spot from before that join and the own bed come back
+    with it now, as going home does."""
+    make_slot(tmp, "S1")
+    session_rt(L, tmp)
+    L.execute(REFUSING_PLAYER + '; REFUSE = function() return false end; POS = { X = 100, Y = 200, Z = 300 }')
+    L.execute('PC.RespawnPointEnabled = true; PC.RespawnLoc = { Translation = { X = 100, Y = 200, Z = 300 }, '
+              'Rotation = { X = 0, Y = 0, Z = 0, W = 1 } }')
+    L.execute('session.init(CFG, "guest", function() return true end)')
+    L.execute('session.set_peer_locator(function() return { X = 5000, Y = 6000, Z = 700 } end)')
+    join_and_arrive(L)
+    check(L.eval('session.in_world()') is True and bed_now(L) == HOST_BED and L.eval('POS.X') != 100,
+          "(setup) joined, moved to the host, the host's bed (%s)" % bed_now(L))
+    L.execute(LIVE_TICK)
+    L.execute('CFG.save.live_backup_minutes = 0.05; require("mirror.charsnap").configure(CFG); GAME_SAVE(); LIVE(12)')
+    lst = live_folders(L)
+    check(len(lst) == 1 and lst[0]["reason"] == "co-op character, playing", "(setup) a copy while playing (%s)" % lst)
+    folder = lst[0]["folder"] if lst else "?"
+    m = manifest_text(tmp, "S1", folder) if lst else ""
+    check("\nhome=100.0 200.0 300.0 10.0\n" in m and ("\nbed=" + HOME_BED + "\n") in m,
+          "the copy notes the spot before the join and the own bed (%s)" % m.split("\nfile ")[0].replace("\n", " | "))
+    L.execute('session.request_toggle()')
+    L.execute('TICK(40)')
+    check(L.eval('session.state()') == "idle" and L.eval('require("mirror.slotguard").log_read()') is None
+          and "home|S1" not in beds_file(tmp), "(setup) home, the session closed, the own bed back on")
+    # a later start: that copy restored; the character loads where it stood in the friend's world, the friend's bed on
+    L.eval('require("mirror.backups").request_restore(...)', "S1", folder)
+    L.execute('session.startup_restore()')
+    check(read(os.path.join(saves(tmp), "S1", "Player.sav")) == read(os.path.join(broot(tmp), "S1", folder, "Player.sav")),
+          "the copy is restored")
+    check(("home|S1=" + HOME_BED) in beds_file(tmp), "...the own bed is due again for the own world")
+    L.execute('POS = { X = 5000, Y = 6000, Z = 700 }; PC.RespawnLoc = { Translation = { X = 5000, Y = 6000, Z = 700 }, '
+              'Rotation = { X = 0, Y = 0, Z = 0, W = 1 } }')
+    L.execute('local old = PLAYER; PLAYER = setmetatable({ addr = 8, GetAddress = function() return 8 end }, { __index = old }); '
+              'CURRENT = "S1"; for _, fn in ipairs(NEW_PLAYER) do fn() end')
+    L.execute('TICK(30)')
+    pos = (L.eval('POS.X'), L.eval('POS.Y'), L.eval('POS.Z'))
+    check(pos == (100, 200, 300), "the own world loaded: moved back to the spot from before that join (%s)" % (pos,))
+    check(bed_now(L) == HOME_BED and "home|S1" not in beds_file(tmp), "...and the own bed is on again (%s)" % bed_now(L))
+    full = [e for e in listing(L, "S1") if e["kind"] == "full"]
+    check(full and "home=" not in manifest_text(tmp, "S1", full[-1]["folder"]), "a copy of the whole save notes neither")
+
+
+@test
+def realm_character_copies_while_playing(L, tmp):
+    """A Realm character played in a co-op save goes into that Realm's Backups every few minutes (plain names, its
+    own pool), never the own save's, and RESTORE takes such a copy like any Realm copy."""
+    rdir = realm_rt(L, tmp)
+    make_slot(tmp, COOP, tag=b"realm char", world=False)
+    L.execute('slotguard = require("mirror.slotguard")')
+    log_write(L, step="joined", own="S1", own_stamp="1234", coop=COOP, realm=REALM)
+    L.execute('CURRENT = "' + COOP + '"; CFG.save.live_backup_minutes = 0.05; require("mirror.charsnap").configure(CFG)')
+    L.execute('for _ = 1, 12 do require("mirror.charsnap").tick(0.5) end')
+    lst = rb_list(L)
+    check(len(lst) == 1 and lst[0]["kind"] == "live" and lst[0]["reason"] == "while playing",
+          "one copy of the Realm character while playing (%s)" % lst)
+    f = lst[0]["folder"] if lst else "?"
+    bdir = os.path.join(broot(tmp), "SurrounSync Realms", REALM, f)
+    got = sorted(os.listdir(bdir)) if os.path.isdir(bdir) else []
+    check(got == sorted(["Player.sav", "PlayerInfo.sav", "_SDQuests.sav", "_SkillTree.sav", "backup.txt"]),
+          "the character and its sidecars by plain name (%s)" % got)
+    check(os.path.isdir(bdir) and read(os.path.join(bdir, "_SDQuests.sav")) == read(os.path.join(saves(tmp), COOP + "_SDQuests.sav")),
+          "the sidecars come from the co-op save")
+    check(listing(L, "S1") == [], "nothing in the own save's backups")
+    rb_store(L, b"v1")
+    store = '(function(id, files) return rm.store_character(id, files) end)'
+    r = L.eval('(function(...) return { backups.restore_realm(...) } end)(...)', REALM, f, L.eval('rm.char_dir(...)', REALM), L.eval(store))
+    check(r[1] is True and read(os.path.join(rdir, "character", "Player.sav")) == read(os.path.join(saves(tmp), COOP, "Player.sav")),
+          "RESTORE makes it the Realm's character again (%s)" % (r[2],))
+
+
 PLAYER_SET = ("Player.sav", "PlayerInfo.sav", "_SDQuests.sav", "_SkillTree.sav")
 
 
@@ -3850,9 +4150,12 @@ def realm_backup_guest_safe_points(L, tmp):
     L.execute('session.request_toggle()')
     L.execute('TICK(6)')
     lst = rb_list(L)
-    check(len(lst) == 2 and lst[0]["reason"] == "after leaving", "leave: a copy of the character that was stored (%s)" % [e["reason"] for e in lst])
+    check(len(lst) == 3 and lst[0]["reason"] == "after leaving", "leave: a copy of the character that was stored (%s)" % [e["reason"] for e in lst])
     check(lst and read(os.path.join(broot(tmp), "SurrounSync Realms", REALM, lst[0]["folder"], "Player.sav"))
           == read(os.path.join(rdir, "character", "Player.sav")), "...the one the Realm holds now")
+    check(len(lst) == 3 and lst[1]["reason"] == "on leaving" and lst[1]["kind"] == "live"
+          and read(os.path.join(broot(tmp), "SurrounSync Realms", REALM, lst[1]["folder"], "Player.sav"))
+          == read(os.path.join(rdir, "character", "Player.sav")), "...and a copy of the played one taken before it was stored")
     check(all(e["kind"] != "realm" for e in listing(L, "S1")), "the Realm copies are not in the own save's co-op list")
 
 
@@ -3876,9 +4179,12 @@ def realm_backup_host_safe_points(L, tmp):
     lst = rb_list(L)
     now = read(os.path.join(rdir, "character", "Player.sav"))
     check(now != stored["Player.sav"], "(setup) the leave stored the played character")
-    check(len(lst) == 2 and lst[0]["reason"] == "after leaving" and
+    check(len(lst) == 3 and lst[0]["reason"] == "after leaving" and
           read(os.path.join(broot(tmp), "SurrounSync Realms", REALM, lst[0]["folder"], "Player.sav")) == now,
           "leave: a copy of the character it stored (%s)" % [e["reason"] for e in lst])
+    check(len(lst) == 3 and lst[1]["reason"] == "on leaving" and lst[1]["kind"] == "live"
+          and read(os.path.join(broot(tmp), "SurrounSync Realms", REALM, lst[1]["folder"], "Player.sav")) == now,
+          "...and a copy of the played one, taken from the co-op save before the upload stored it")
 
 
 @test

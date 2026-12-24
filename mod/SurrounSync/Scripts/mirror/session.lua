@@ -150,7 +150,8 @@ local own_stamp = nil
 local leave_try = nil
 
 local function configure_store()
-    backups.configure{ saves_dir = saves_dir(), kept = cfg.save and cfg.save.backups_kept or 10, version = V.VERSION }
+    backups.configure{ saves_dir = saves_dir(), kept = cfg.save and cfg.save.backups_kept or 10,
+                       kept_live = cfg.save and cfg.save.live_backups_kept or 12, version = V.VERSION }
     slotguard.configure{ saves_dir = saves_dir(), coop_base = cfg.phase2.coop_slot, legacy_base = cfg.phase2.legacy_coop_slot }
     beds.init(saves_dir():gsub("\\SaveGames$", "") .. "\\mirror_coop_beds.txt")
 end
@@ -577,10 +578,18 @@ local function repair_slot(slot)
 end
 
 restore_now = function(slot, folder)
+    local m = backups.manifest(slot, folder)
     local ok, err, permanent = slotguard.apply_restore(slot, folder)
     if ok or permanent then
         backups.cancel_restore()
         slotguard.log_clear()
+    end
+    -- a co-op character's copy stood in the friend's world: the own world's spot from before that join and its bed
+    -- come back with it, as after going home (the bed once the own world is loaded, restore_home_bed)
+    if ok and m then
+        local pose = parse_pose(m.home)
+        if pose then startup_home = { slot = slot, pose = pose } end
+        if m.bed then beds.set(beds.home_key(slot), m.bed) end
     end
     if ok then say_later("Restored " .. slot .. " to the backup from " .. folder .. ".", "good")
     elseif permanent then say_later("Couldn't restore " .. slot .. ". Your save is unchanged.", "bad")
@@ -606,7 +615,7 @@ local function close_unfinishable(t, why)
     for _, coop in ipairs(coops) do
         if slotguard.has_character(coop) then
             local key = (own and slotguard.is_own(own)) and own or coop
-            local f, e = backups.take{ slot = key, from = coop, kind = "character", reason = "co-op character rescued" }
+            local f, e = backups.take{ slot = key, from = coop, kind = "character", reason = "co-op character rescued", session = t }
             if not f then
                 log.error("session: can't close the unfinished session (" .. why .. ") - no backup of " .. coop .. "'s character (" .. tostring(e) .. ")")
                 return false
@@ -849,6 +858,7 @@ local function character_home(t)
         return "copied"
     end
     local rm = require("mirror.realm")
+    backups.take_live(t, "on leaving")
     local ok, err = rm.store_character(t.realm, character)
     if not ok then return nil, err end
     log.info("session: Realm character stored in Realm " .. t.realm)
@@ -880,6 +890,14 @@ local function unplanned_exit(cur, before_load)
     slotguard.log_write(t)
     local r, err = character_home(t)
     if r == "copied" or r == "empty" then
+        -- (EMS still held the own save's PlayerInfo from before the join: Continue / the game's Load read that, not
+        -- the copied file, and the next save wrote the pre-join character over it - report 2026-12-14. No world of
+        -- the session's is left at the main menu, so the game instance is the context.)
+        if not t.realm then
+            local gi = FindFirstOf("SD_GameInstance_C")
+            if util.valid(gi) then ems_forget_player(t.own, gi)
+            else log.warn("session: no SD_GameInstance_C - can't refresh the cached character of " .. tostring(t.own)) end
+        end
         slotguard.purge(t.coop)
         if cur == t.own then
             t.step = "home"

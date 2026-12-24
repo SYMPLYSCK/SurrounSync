@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -809,9 +810,6 @@ class TestNet : INet
 
 static class Win
 {
-    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct WAVEFORMATEX { public ushort tag, channels; public uint rate, bytesPerSec; public ushort blockAlign, bits, cbSize; }
     [StructLayout(LayoutKind.Sequential)]
@@ -897,13 +895,23 @@ class Voice
     IntPtr user = IntPtr.Zero;
     public bool Available { get { return user != IntPtr.Zero; } }
     public bool On;
-    public int Key = 0x56;
     public double Volume = 1.0;
     public bool Talking;
     uint rate = 24000;
     readonly byte[] cbuf = new byte[16 * 1024], pcm = new byte[96 * 1024];
     public long Sent, Played;
-    string gameExe;
+    // Push to talk comes from the game (mirror_voice.txt "talk <n>", voice.lua reads the key from its own input, held in
+    // the game while it has focus): this read the keyboard itself (GetAsyncKeyState + the foreground window), which
+    // antivirus counts against it as a keylogger's habit next to the microphone (GitHub #3 / #7). While it's held, n goes
+    // up every 0.25 s; unmoved for TalkStaleMs (a frozen or closed game) it counts as let go. 0 = not held.
+    public const long TalkStaleMs = 1000;
+    long talkN, talkAt = long.MinValue / 2;
+    public void SetTalk(long n)
+    {
+        if (n == talkN) return;
+        talkN = n;
+        talkAt = Clock.Ms();
+    }
 
     public void Init(IntPtr steamUser, Action<string> log)
     {
@@ -911,30 +919,16 @@ class Voice
         if (user == IntPtr.Zero) return;
         try { rate = Steam.SteamAPI_ISteamUser_GetVoiceOptimalSampleRate(user); } catch { }
         if (rate < 8000 || rate > 48000) rate = 24000;
-        try { gameExe = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\..\SurrounDead-Win64-Shipping.exe")); } catch { }
         log("voice ready (" + rate + " Hz)");
     }
 
-    bool GameFocused()
-    {
-        try
-        {
-            uint pid; Win.GetWindowThreadProcessId(Win.GetForegroundWindow(), out pid);
-            var p = Process.GetProcessById((int)pid);
-            return p.ProcessName == "SurrounDead-Win64-Shipping"
-                && (gameExe == null || string.Equals(p.MainModule.FileName, gameExe, StringComparison.OrdinalIgnoreCase));
-        }
-        catch { return false; }
-    }
+    public bool TalkHeld() { return talkN != 0 && Clock.Ms() - talkAt < TalkStaleMs; }
 
-    long focusAt = 0; bool focused = false;
     // the packet we recorded this loop (or null): the bridge sends it to everyone who should hear us
     public byte[] Tick()
     {
         if (!Available) return null;
-        long t = Clock.Ms();
-        if (t - focusAt > 300) { focusAt = t; focused = GameFocused(); }
-        bool want = On && focused && (Win.GetAsyncKeyState(Key) & 0x8000) != 0;
+        bool want = On && TalkHeld();
         if (want != Talking)
         {
             Talking = want;
@@ -1050,11 +1044,14 @@ class PeerLink
     public readonly VoiceOut voice = new VoiceOut();
     public bool Connected { get { return epoch != null; } }
     public bool liveSent;
+    public long peerLogAt = long.MinValue / 2;   // Now() when this peer was last sent our log's end (a bug report of theirs)
+    public long logFrom = -1;            // our mirror_log.txt's length when they connected: only what came after goes to them
     // Reliable-lane check (DBG-20261030-005: over Steam a guest got the host's heartbeats and poses but none of its
     // reliable packets): numbered probes go out on the reliable channel, the peer echoes the newest in its 'H'.
     public long probeN, probeAcked, probeAt, probeWaitSince, closeDue, peerResetAt;
     public bool peerEchoes;              // their bridge echoes probes (an older one doesn't: no check)
     public bool peerSplit;               // their bridge puts 'J' pieces together (its 'H' lists "J")
+    public bool peerRaw;                 // ... and takes a world file's raw bytes ('D', its 'H' lists "D")
     public int resets;
     public string probeIn = null;        // "<their epoch>:<newest probe of theirs>", echoed in our 'H'
     public string route;                 // direct / relay as last seen (a change is logged)
@@ -1106,6 +1103,21 @@ class Bridge
     volatile string updateVersion = null;
     volatile bool updateByLauncher = false;   // set before updateVersion: the mod launcher put this SurrounSync here
     volatile string reportLine = null;
+    // The other players' logs in a bug report: the reporter's bridge asks every connected player (blob "peerlogask",
+    // a nonce); each answers at most once per peerLogEveryMs from the same asker with what its own mirror_log.txt
+    // got since that asker connected, the last PEERLOG_BYTES of it at most, scrubbed before it leaves (blob "peerlog":
+    // nonce, the log, END). Never the lines before: the log holds earlier sessions with other people, their chat and
+    // Steam ids (Sentinel R7). The report waits up to peerLogWaitMs, then goes with what came, each answer cut to
+    // PEERLOG_BYTES. (SURROUNSYNC_TEST_PEERLOG_WAIT_MS / _EVERY_MS: the tests' wait and gap)
+    const int PEERLOG_BYTES = 256 * 1024;
+    static readonly long peerLogEveryMs = EnvMs(Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_PEERLOG_EVERY_MS"), 15000);
+    static readonly int peerLogWaitMs = EnvMs(Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_PEERLOG_WAIT_MS"), 8000);
+    volatile string peerLogAsk;                                 // report thread -> loop: ask everyone, this nonce
+    volatile KeyValuePair<string, string>[] peerLogAsked;       // loop -> report thread: (in-tag, name) of each asked
+    readonly Queue<KeyValuePair<PeerLink, string>> peerLogOut = new Queue<KeyValuePair<PeerLink, string>>();   // (lock it)
+    // tests: report zips go here and are never sent; no system files in them (SURROUNSYNC_TEST_LOCAL: their local folder)
+    static readonly string testReportOut = Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_REPORT_OUT");
+    static int EnvMs(string s, int def) { int v; return int.TryParse(s, out v) && v > 0 && v <= 60000 ? v : def; }
     const long REQUEST_TIMEOUT = 60000;
     const int MAX_POSE = 2048, MAX_HELLO = 256, MAX_PART = CHUNK + 1024, MAX_PARTS = 32, MAX_BLOB_NAMES = 256;
     // (SURROUNSYNC_TEST_BLOB_CAP: a lower cap for the tests, never a higher one)
@@ -1320,6 +1332,12 @@ class Bridge
                 }
             }
             catch (Exception e) { localAliasNote = "save folder alias failed: " + e.Message; }
+        if (testReportOut != null)
+        {
+            SurrounSyncShared.Report.OutDir = testReportOut;
+            SurrounSyncShared.Report.LocalDir = Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_LOCAL") ?? testReportOut;
+            SurrounSyncShared.Report.NoSystem = true;
+        }
         auto = role == "auto";
         if (auto) role = "idle";
         other = role == "host" ? "guest" : "host";
@@ -1471,6 +1489,7 @@ class Bridge
                 if (browsing && net.Servers != null) { browsing = false; Log("found " + net.Servers.Count + " public game(s)"); WriteLobby(); }
             }
             if (auto && t - lastLobby > 2000) { Step("lobby file"); lastLobby = t; WriteLobby(); }
+            Step("partner logs"); PumpPeerLogs();
             if (role == "idle")
             {
                 Step("idle receive"); Drain(0); Drain(1);
@@ -1489,9 +1508,10 @@ class Bridge
                 if (t - l.lastHello > 1000 && Reachable(l))
                 {
                     Step("hello"); l.lastHello = t;
-                    // (6th: what this bridge understands - "J" = reliable pieces; older bridges ignore the field)
+                    // (6th: what this bridge understands - "J" = reliable pieces, "D" = raw world files; older bridges
+                    // ignore the field, or look for their letter in it)
                     SendRaw(l, 'H', epoch + " " + Unix() + " " + role + " " + (!gameCheck || gameMissing == 0 ? "1" : "0")
-                        + " " + (l.probeIn ?? "-") + " J", false);
+                        + " " + (l.probeIn ?? "-") + (noRaw ? " J" : " JD"), false);
                     // Steam only knows the names of your friends ("[unknown]" for anyone else): we say ours
                     if (t - l.lastNameSent > 5000) { l.lastNameSent = t; SendRaw(l, 'N', net.MyName ?? "", false); }
                 }
@@ -1525,7 +1545,8 @@ class Bridge
             if (vp != null) foreach (var l in links) if (!l.mate && (role == "host" || l.slot == 0)) SendBytesRaw(l, vp, false, 2);
             if (role == "host") foreach (var l in links) if (Live(l) != l.liveSent) { l.liveSent = !l.liveSent; rosterDirty = true; }
             if (role == "host" && (rosterDirty || t - rosterAt > 5000)) { Step("roster"); SendRoster(t); }
-            if (t - voiceCfgAt > 250) { voiceCfgAt = t; ReadVoiceSettings(); }
+            // (voice on: every 50 ms - push to talk is in it, and talking starts when it's read)
+            if (t - voiceCfgAt > (voice.On ? 50 : 250)) { voiceCfgAt = t; ReadVoiceSettings(); }
             WriteVoiceState();
             if (t - lastStatus > 2000) { Step("status file"); lastStatus = t; WriteStatus(); }
             Step("game check");
@@ -1829,12 +1850,12 @@ class Bridge
         }
         else if (c.StartsWith("clip "))
         {
-            // CO-OP COPY: clip.exe runs here, off the game thread (the mod's own io.popen froze the game)
+            // CO-OP COPY: copied here, off the game thread (the mod's own io.popen froze the game)
             string text = c.Substring(5).Trim();
             if (text.Length == 0 || text.Length > 64 || !System.Text.RegularExpressions.Regex.IsMatch(text, "^[A-Za-z0-9-]+$")) { Log("clip: refused"); return; }
             System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                try { if (!Realms.Clip(text)) Console.Error.WriteLine("clip: clip.exe failed"); }
+                try { if (!Realms.Clip(text)) Console.Error.WriteLine("clip: the clipboard couldn't be set"); }
                 catch (Exception e) { Console.Error.WriteLine("clip: " + e.Message); }
             });
         }
@@ -1930,7 +1951,8 @@ class Bridge
     static string Clean(string s) { return (s ?? "").Replace('\n', ' ').Replace('\r', ' '); }
 
     static string ModDir() { return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..")); }
-    static string Win64Dir() { return Path.GetFullPath(Path.Combine(ModDir(), "..", "..", "..")); }
+    // (SURROUNSYNC_TEST_WIN64: the tests' game folder, where their mirror_log.txt is)
+    static string Win64Dir() { return Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_WIN64") ?? Path.GetFullPath(Path.Combine(ModDir(), "..", "..", "..")); }
     static string GameRoot() { return Path.GetFullPath(Path.Combine(Win64Dir(), "..", "..", "..")); }
 
     void StartUpdateCheck()
@@ -1976,19 +1998,15 @@ class Bridge
 
     void StartUpdater()
     {
-        string setup = Path.Combine(SurrounSyncShared.Release.AppDir, SurrounSyncShared.Release.SetupName);
         try
         {
+            // (an old setup's updater is never started from here: a program that starts another one to replace files is
+            // a pattern antivirus counts against it, and no release has carried the setup since 1.1.2)
             if (updateByLauncher) Log("update: installed by the SurrounDead Mod Launcher - the mod tells the player to update there");
-            else if (File.Exists(setup))
-            {
-                Process.Start(new ProcessStartInfo(setup, "--update --wait-game") { UseShellExecute = true });
-                Log("update: started " + setup);
-            }
             else
             {
                 Process.Start(new ProcessStartInfo("https://github.com/" + SurrounSyncShared.Release.Repo + "/releases/latest") { UseShellExecute = true });
-                Log("update: no installed setup - opened the release page");
+                Log("update: opened the release page");
             }
         }
         catch (Exception e) { Log("update: couldn't start the updater: " + e.Message); }
@@ -2003,21 +2021,149 @@ class Bridge
         var th = new Thread(() =>
         {
             string err;
-            string zip = SurrounSyncShared.Report.Create(Win64Dir(), out err, false, message);
+            var partners = CollectPeerLogs();
+            string zip = SurrounSyncShared.Report.Create(Win64Dir(), out err, false, message, partners);
             Log(zip != null ? "bug report saved: " + zip : "bug report failed: " + err);
             if (zip == null) { reportLine = "reporterror " + Clean(err); return; }
             string sent = "off";
-            if (SurrounSyncShared.Report.CanSend)
+            if (SurrounSyncShared.Report.CanSend && testReportOut == null)
             {
                 reportLine = "reporting";
                 string serr;
-                sent = SurrounSyncShared.Report.Send(zip, Win64Dir(), out serr) ? "ok" : "failed:" + Clean(serr);
-                Log("bug report upload: " + sent);
+                sent = SurrounSyncShared.Report.Send(zip, Win64Dir(), out serr, partners) ? "ok" : "failed:" + Clean(serr);
+                Log("bug report upload: " + sent + (sent == "ok" && serr != null ? " (" + serr + ")" : ""));
             }
             reportLine = "report " + zip + "\nreportsent " + sent;
         });
         th.IsBackground = true;
         th.Start();
+    }
+
+    // (report thread) the other players' log ends for this report: asked through the loop, as many as answer in time
+    List<KeyValuePair<string, string>> CollectPeerLogs()
+    {
+        var got = new List<KeyValuePair<string, string>>();
+        string nonce = Guid.NewGuid().ToString("N").Substring(0, 16);
+        long until = Now() + peerLogWaitMs;
+        peerLogAsked = null;
+        peerLogAsk = nonce;
+        while (peerLogAsked == null && Now() < until) Thread.Sleep(20);
+        var asked = peerLogAsked;
+        if (asked == null) { peerLogAsk = null; Log("bug report: couldn't ask the other players for their logs (the connection loop is busy)"); return got; }
+        if (asked.Length == 0) return got;
+        var have = new string[asked.Length];
+        int n = 0;
+        while (n < asked.Length && Now() < until)
+        {
+            Thread.Sleep(50);
+            for (int i = 0; i < asked.Length; i++)
+            {
+                if (have[i] != null) continue;
+                string path = Path.Combine(dir, "mirror_peerlog_" + asked[i].Key + ".txt");
+                string s = ReadShared(path);
+                if (s == null || !s.StartsWith(nonce + "\n") || !s.EndsWith("\nEND\n")) continue;
+                string text = s.Substring(nonce.Length + 1, s.Length - nonce.Length - 1 - "\nEND\n".Length);
+                if (text.Length > PEERLOG_BYTES)   // (more than any bridge of ours sends)
+                {
+                    text = text.Substring(text.Length - PEERLOG_BYTES);
+                    int nl = text.IndexOf('\n');
+                    text = nl < 0 ? "" : text.Substring(nl + 1);
+                }
+                have[i] = text;
+                n++;
+                // (one left behind holds an old nonce: never taken for a later report, replaced by its answer)
+                try { File.Delete(path); }
+                catch (IOException e) { Log("bug report: couldn't remove " + Path.GetFileName(path) + ": " + e.Message); }
+                catch (UnauthorizedAccessException e) { Log("bug report: couldn't remove " + Path.GetFileName(path) + ": " + e.Message); }
+            }
+        }
+        var said = new List<string>();
+        for (int i = 0; i < asked.Length; i++)
+        {
+            got.Add(new KeyValuePair<string, string>(asked[i].Value, have[i]));
+            said.Add(Clean(asked[i].Value) + (have[i] != null ? " " + (have[i].Length / 1024) + " KB" : " no answer"));
+        }
+        Log("bug report: the other players' logs: " + string.Join(", ", said.ToArray()));
+        return got;
+    }
+
+    // (loop) asks for a report thread, and sends the answers AnswerPeerLog made
+    void PumpPeerLogs()
+    {
+        string nonce = peerLogAsk;
+        if (nonce != null)
+        {
+            peerLogAsk = null;
+            var asked = new List<KeyValuePair<string, string>>();
+            foreach (var l in links)
+                if (l.Connected && Reachable(l) && SendBlob(l, "peerlogask", nonce)) asked.Add(new KeyValuePair<string, string>(l.inTag, l.name));
+            peerLogAsked = asked.ToArray();
+        }
+        while (true)
+        {
+            KeyValuePair<PeerLink, string> a;
+            lock (peerLogOut) { if (peerLogOut.Count == 0) break; a = peerLogOut.Dequeue(); }
+            if (links.Contains(a.Key) && a.Key.Connected) SendBlob(a.Key, "peerlog", a.Value);
+        }
+    }
+
+    // A player's bug report asks for the end of our log: read and scrubbed off the loop (a 256 KB scrub takes a
+    // while), sent by PumpPeerLogs. Our user name is scrubbed here, where it is known.
+    void AnswerPeerLog(PeerLink l, string nonce)
+    {
+        if (nonce.Length == 0 || nonce.Length > 32) return;
+        foreach (char c in nonce) if (!Uri.IsHexDigit(c)) return;
+        long t = Now();
+        if (t - l.peerLogAt < peerLogEveryMs)
+        {
+            Log(l.name + " asked for my log again within " + peerLogEveryMs / 1000 + " s - not sent");
+            return;
+        }
+        l.peerLogAt = t;
+        string path = LogPath();
+        long from = Math.Max(0, l.logFrom);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string text = LogTail(path, from, PEERLOG_BYTES);
+            text = text == null ? "(no mirror_log.txt to send)\n" : text == "" ? "(nothing in my SurrounSync log since you connected)\n"
+                : SurrounSyncShared.Diagnose.Scrub(text);
+            lock (peerLogOut) peerLogOut.Enqueue(new KeyValuePair<PeerLink, string>(l, nonce + "\n" + text + "\nEND\n"));
+            Log("sent the end of my SurrounSync log (" + text.Length / 1024 + " KB) to " + l.name + " for their bug report");
+        });
+    }
+
+    static string LogPath() { return Path.Combine(Win64Dir(), "mirror_log.txt"); }
+    static long LogLength()
+    {
+        try { return new FileInfo(LogPath()).Length; }
+        catch (IOException) { return 0; }
+        catch (UnauthorizedAccessException) { return 0; }
+    }
+
+    // What another program wrote to a file since byte from (the whole file when it is shorter now: it was started
+    // again), the last max bytes of it at most, from a whole line; null if it can't be read
+    static string LogTail(string path, long from, int max)
+    {
+        try
+        {
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long len = f.Length;
+                if (from > len) from = 0;
+                long start = Math.Max(from, len - max);
+                // (read from one byte before: a line that starts right at start is kept, one cut in two is not)
+                long at = Math.Max(0, start - 1);
+                f.Seek(at, SeekOrigin.Begin);
+                var buf = new byte[(int)(len - at)];
+                int n = 0, r;
+                while (n < buf.Length && (r = f.Read(buf, n, buf.Length - n)) > 0) n += r;
+                int skip = 0;
+                if (start > 0) { int nl = Array.IndexOf(buf, (byte)'\n', 0, n); skip = nl < 0 ? n : nl + 1; }
+                return Encoding.UTF8.GetString(buf, skip, n - skip);
+            }
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
     static string Get(Dictionary<string, string> d, string k, string def) { string v; return d.TryGetValue(k, out v) && v != "" ? v.Replace(' ', '_') : def; }
 
@@ -2043,7 +2189,7 @@ class Bridge
         {
             double v; if (!double.TryParse(f[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v)) continue;
             if (f[i] == "on") voice.On = v != 0;
-            else if (f[i] == "key" && v > 0 && v < 256) voice.Key = (int)v;
+            else if (f[i] == "talk") voice.SetTalk((long)v);
             else if (f[i] == "volume") voice.Volume = Math.Max(0, Math.Min(1, v / 100.0));
             else if (f[i] == "dist") { var p = Primary(); if (p != null) p.voice.Distance = v; }
             else if (f[i].StartsWith("dist_")) { string tag = f[i].Substring(5); foreach (var l in links) if (l.outTag == tag) l.voice.Distance = v; }
@@ -2310,11 +2456,32 @@ class Bridge
         return true;
     }
 
-    static byte[] Deflate(byte[] raw)
+    static byte[] Deflate(byte[] raw) { return Deflate(raw, CompressionLevel.Fastest); }
+
+    static byte[] Deflate(byte[] raw, CompressionLevel level)
     {
         using (var m = new MemoryStream())
         {
-            using (var d = new DeflateStream(m, CompressionLevel.Fastest, true)) d.Write(raw, 0, raw.Length);
+            using (var d = new DeflateStream(m, level, true)) d.Write(raw, 0, raw.Length);
+            return m.ToArray();
+        }
+    }
+
+    // as InflateFrom, the bytes themselves
+    byte[] InflateBytes(PeerLink l, byte[] z, int offset, int cap)
+    {
+        using (var src = new MemoryStream(z, offset, z.Length - offset))
+        using (var d = new DeflateStream(src, CompressionMode.Decompress))
+        using (var m = new MemoryStream())
+        {
+            var buf = new byte[16384];
+            int n;
+            while ((n = d.Read(buf, 0, buf.Length)) > 0)
+            {
+                m.Write(buf, 0, n);
+                if (m.Length > cap) throw new InvalidDataException("too big");
+            }
+            l.byteTokens -= m.Length * 4 / 3;   // (what it is written as: base64 text)
             return m.ToArray();
         }
     }
@@ -2550,10 +2717,67 @@ class Bridge
     const int COMPRESS_FROM = 512, FRAG = 1100, MAX_FRAGS = 64;
     int fragId;
 
+    // A join's world file (blob "file_*": "<tag>:<len>:<base64>\nEND\n", link.put_file) to a bridge that takes 'D':
+    // its raw bytes, deflated - base64 hides the bytes' repeats from deflate (a 223 KB world: 273 KB on the wire as
+    // text). The other bridge writes the very same text: only a body that comes back the same from its bytes goes
+    // this way. Not to another guest (the host's bridge passes those on). false: not one of these, send it as text.
+    // (SURROUNSYNC_TEST_NO_RAW=1: a bridge that doesn't know 'D', like one before it)
+    static readonly bool noRaw = Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_NO_RAW") == "1";
+    const string BLOB_END = "\nEND\n";
+    bool SendRawFile(PeerLink l, string name, string body, out bool ok)
+    {
+        ok = false;
+        if (!name.StartsWith("file_") || !l.peerRaw || l.mate || noRaw || !body.EndsWith(BLOB_END)) return false;
+        int c1 = body.IndexOf(':'), c2 = c1 < 0 ? -1 : body.IndexOf(':', c1 + 1);
+        if (c2 < 0 || body.IndexOf('\n', 0, c2) >= 0) return false;
+        int len;
+        if (!int.TryParse(body.Substring(c1 + 1, c2 - c1 - 1), NumberStyles.None, CultureInfo.InvariantCulture, out len)) return false;
+        string b64 = body.Substring(c2 + 1, body.Length - c2 - 1 - BLOB_END.Length);
+        byte[] raw;
+        try { raw = Convert.FromBase64String(b64); }
+        catch (FormatException) { return false; }
+        if (raw.Length != len || Convert.ToBase64String(raw) != b64) return false;
+        long t0 = Clock.Ms();
+        byte[] head = Encoding.UTF8.GetBytes(epoch + "\n" + name + "\n" + body.Substring(0, c2 + 1) + "\n");
+        var all = new byte[head.Length + raw.Length];
+        Buffer.BlockCopy(head, 0, all, 0, head.Length);
+        Buffer.BlockCopy(raw, 0, all, head.Length, raw.Length);
+        byte[] z = Deflate(all, CompressionLevel.Optimal);
+        if (z.Length > CHUNK) return false;
+        ok = SendBytes(l, 'D', z, true);
+        if (ok)
+        {
+            l.txBlobs++;
+            if (l.loggedTx.Add(name))
+                Log("sent " + name + " to " + l.name + " (" + body.Length + " chars, " + z.Length + " B compressed, raw, " + (Clock.Ms() - t0) + " ms)");
+        }
+        return true;
+    }
+
+    // 'D' (SendRawFile): written as the text blob it stands for, through the same path as a 'B'
+    void TakeD(PeerLink l, byte[] data, int o)
+    {
+        byte[] all = InflateBytes(l, data, o, MAX_INFLATE);
+        int n1 = Array.IndexOf(all, (byte)'\n');
+        int n2 = n1 < 0 ? -1 : Array.IndexOf(all, (byte)'\n', n1 + 1);
+        int n3 = n2 < 0 ? -1 : Array.IndexOf(all, (byte)'\n', n2 + 1);
+        if (n3 < 0) throw new InvalidDataException("no header");
+        string[] h = Encoding.UTF8.GetString(all, 0, n3).Split('\n');   // epoch, name, "<tag>:<len>:"
+        string pre = h[2];
+        int c1 = pre.IndexOf(':'), len;
+        if (c1 < 0 || !pre.EndsWith(":") || pre.Length - 1 <= c1 + 1
+            || !int.TryParse(pre.Substring(c1 + 1, pre.Length - c1 - 2), NumberStyles.None, CultureInfo.InvariantCulture, out len))
+            throw new InvalidDataException("bad header");
+        if (len != all.Length - n3 - 1) throw new InvalidDataException(len + " B said, " + (all.Length - n3 - 1) + " B came");
+        if (!h[1].StartsWith("file_")) throw new InvalidDataException("not a file");
+        Handle(l, 'B', h[0] + "\n" + h[1] + "\n" + pre + Convert.ToBase64String(all, n3 + 1, len) + BLOB_END);
+    }
+
     bool SendBlob(PeerLink l, string name, string body)
     {
         bool ok;
         if (!LatestWins.Contains(name) && Fallback(l)) return SendGuaranteed(l, name, body);
+        if (SendRawFile(l, name, body, out ok)) return ok;
         byte[] big = body.Length > CHUNK && body.Length <= MAX_INFLATE - 1024 ? Deflate(Encoding.UTF8.GetBytes(epoch + "\n" + name + "\n" + body)) : null;
         if (big != null && big.Length <= CHUNK)
         {
@@ -2820,7 +3044,7 @@ class Bridge
     // the biggest packet of a type we accept (-1: a type this bridge doesn't know)
     static int MaxSize(char type)
     {
-        return type == 'P' ? MAX_POSE : type == 'H' ? MAX_HELLO : (type == 'B' || type == 'K' || type == 'Z') ? MAX_PART
+        return type == 'P' ? MAX_POSE : type == 'H' ? MAX_HELLO : (type == 'B' || type == 'K' || type == 'Z' || type == 'D') ? MAX_PART
              : (type == 'C' || type == 'A' || type == 'R' || type == 'T' || type == 'N' || type == 'Q') ? 256 : type == 'V' ? 8192
              : (type == 'F' || type == 'G') ? FRAG + 16 : type == 'Y' ? 1200 : type == 'J' ? PIECE + 16
              : type == 'W' ? 1024 : type == 'X' ? MAX_PART + 9 : -1;
@@ -2956,6 +3180,13 @@ class Bridge
             catch (Exception e) { Dropped(l, "bad " + (char)t + " " + e.Message); }
             return;
         }
+        if (t == (byte)'D')
+        {
+            if (noRaw) { Unknown(l, 'D'); return; }
+            try { TakeD(l, data, o + 1); }
+            catch (Exception e) { Dropped(l, "bad D " + e.Message); }
+            return;
+        }
         if (t == (byte)'G' || t == (byte)'Y')
         {
             try { if (t == (byte)'G') TakeG(l, data, o); else TakeGAck(l, data, o); }
@@ -3002,6 +3233,7 @@ class Bridge
 
     void WriteBlob(PeerLink l, string name, string body)
     {
+        if (name == "peerlogask") { AnswerPeerLog(l, body); return; }   // (a request, never a file)
         if (name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return;
         // the index file is "name generation" lines, so no spaces; the mod sends ~60 names, so a peer can't fill the
         // folder with endless new ones (counted per peer session: BlobEpoch deletes the old session's files)
@@ -3129,6 +3361,7 @@ class Bridge
             {
                 l.epoch = f[0];
                 Log("connected to " + l.name + " (their session " + l.epoch + ")");
+                if (l.logFrom < 0) l.logFrom = LogLength();
                 l.sent.Clear(); l.lastPose = null;
                 // their bridge (re)started: the lane check and its fallback start over
                 l.fallback = false; l.resets = 0; l.probeWaitSince = 0;
@@ -3142,6 +3375,7 @@ class Bridge
             }
             // "<our epoch>:<n>" = the newest of our probes that came through on the reliable lane ("-": none yet)
             l.peerSplit = f.Length >= 6 && f[5].IndexOf('J') >= 0;
+            l.peerRaw = !noRaw && f.Length >= 6 && f[5].IndexOf('D') >= 0;
             if (f.Length >= 5)
             {
                 l.peerEchoes = true;

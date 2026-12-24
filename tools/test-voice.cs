@@ -78,6 +78,24 @@ static class TestVoice
         for (int i = 0; i < b.Length; i++) if (b[i] != whole[4800 + i]) same = false;
         Check(same, "one player's radio sound runs on across packets (no click at each packet)");
 
+        // push to talk comes from the game ("talk <n>" in mirror_voice.txt), the connector never reads the keyboard
+        Console.WriteLine("push_to_talk_from_the_game");
+        var v = new Voice();
+        long stale = Voice.TalkStaleMs;
+        Check(!v.TalkHeld(), "nothing from the game yet: not held");
+        v.SetTalk(1);
+        Check(v.TalkHeld(), "talk 1: held");
+        System.Threading.Thread.Sleep((int)(stale * 6 / 10)); v.SetTalk(2);
+        System.Threading.Thread.Sleep((int)(stale * 6 / 10));
+        Check(v.TalkHeld(), "the count moving on: still held past the stale time since the first");
+        v.SetTalk(0);
+        Check(!v.TalkHeld(), "talk 0: let go at once");
+        v.SetTalk(3);
+        System.Threading.Thread.Sleep((int)(stale + 150)); v.SetTalk(3);
+        Check(!v.TalkHeld(), "the same count read again for over " + stale + " ms (a frozen game): let go");
+        v.SetTalk(4);
+        Check(v.TalkHeld(), "the game going on: held again");
+
         Console.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
         return failed == 0 ? 0 : 1;
     }

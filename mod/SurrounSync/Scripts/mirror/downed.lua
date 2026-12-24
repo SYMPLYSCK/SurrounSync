@@ -300,6 +300,13 @@ function downed.tick(dt)
     peer_tick(dt, here)
 end
 
+-- a teammate's medical item on me while I'm down (treat.lua): it gets me up as their F would; false if I'm not down
+function downed.revive_from(by)
+    if not sh.down then return false end
+    sh.revive, sh.revive_by = sh.ep, by
+    return true
+end
+
 function downed.status()
     return string.format("downed: %s, downs %d, got up %d, revived others %d, gave up %d, bled out %d",
         not allowed() and "off" or (sh.down and "DOWN" or (peer.down and "they're down" or "up")), stats.downs, stats.got_up,

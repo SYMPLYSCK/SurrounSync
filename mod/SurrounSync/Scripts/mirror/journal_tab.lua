@@ -1044,7 +1044,7 @@ local function refresh_realm_backups(m, on)
     set(u.rb_name, name)
     set(u.rb_info, not r and "No Realms yet - there's no character to back up."
         or not can and "Leave your Realm or co-op game first - backups and restores wait until nothing is open."
-        or #list == 0 and "No backups of your character here yet - SurrounSync makes one every time you open or leave this Realm."
+        or #list == 0 and "No backups of your character here yet - SurrounSync makes one when you open or leave this Realm and every few minutes in it."
         or "Pick a copy to bring back. It applies the next time you open this Realm (your character now is backed up first).")
     vis_hit(u.rb_now, r ~= nil and can)
     for i, row in ipairs(u.rb_rows) do

@@ -580,14 +580,50 @@ class Realms
         return "ok " + code + (copied ? " copied" : " nocopy");
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool CloseClipboard();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EmptyClipboard();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint format, IntPtr mem);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr mem);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr mem);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr mem);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h,
+        IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr wnd);
+
+    // Text onto the clipboard, here (it was a hidden clip.exe: a program starting hidden system tools is counted against
+    // it by antivirus, GitHub #3 / #7). It's opened for a message-only window of ours: opened for none, EmptyClipboard
+    // leaves no owner and SetClipboardData may fail (documented). Another program holding the clipboard: tried for ~1 s.
     internal static bool Clip(string text)
     {
-        var p = new System.Diagnostics.Process();
-        p.StartInfo = new System.Diagnostics.ProcessStartInfo("clip.exe") { UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true };
-        p.Start();
-        p.StandardInput.Write(text);
-        p.StandardInput.Close();
-        return p.WaitForExit(5000) && p.ExitCode == 0;
+        IntPtr wnd = CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, (IntPtr)(-3) /* HWND_MESSAGE */, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (wnd == IntPtr.Zero) return false;
+        try { return ClipFor(wnd, text); }
+        finally { DestroyWindow(wnd); }
+    }
+
+    static bool ClipFor(IntPtr wnd, string text)
+    {
+        bool open = false;
+        for (int i = 0; i < 20 && !(open = OpenClipboard(wnd)); i++) Thread.Sleep(50);
+        if (!open) return false;
+        try
+        {
+            if (!EmptyClipboard()) return false;
+            byte[] utf16 = Encoding.Unicode.GetBytes(text + "\0");
+            IntPtr mem = GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, (UIntPtr)utf16.Length);
+            if (mem == IntPtr.Zero) return false;
+            IntPtr at = GlobalLock(mem);
+            if (at == IntPtr.Zero) { GlobalFree(mem); return false; }
+            System.Runtime.InteropServices.Marshal.Copy(utf16, 0, at, utf16.Length);
+            GlobalUnlock(mem);
+            // (the clipboard owns it once taken; not taken, it's ours to free)
+            if (SetClipboardData(13 /* CF_UNICODETEXT */, mem) == IntPtr.Zero) { GlobalFree(mem); return false; }
+            return true;
+        }
+        finally { CloseClipboard(); }
     }
 
     string Rename(string id, string name)

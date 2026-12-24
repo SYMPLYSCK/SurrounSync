@@ -10,14 +10,26 @@ local ui, w = nil, nil
 local shown, slot_now = {}, nil
 local cache, cache_at = nil, -100
 
+-- The n newest (list: newest first), at most LIVE of them co-op character copies while there are older whole-save
+-- copies to show instead (a co-op evening's character copies would push them all off the page), then the pinned one.
+local LIVE = 2
 function page.pick(list, n)
     n = n or SHOW
-    local out, pinned = {}, nil
-    for i, e in ipairs(list) do
-        if i <= n then out[#out + 1] = e end
+    local lives, others, pinned = 0, 0, nil
+    for _, e in ipairs(list) do
+        if e.kind == "live" then lives = lives + 1 else others = others + 1 end
         if e.pinned then pinned = e end
     end
-    if pinned and #list > n then out[#out + 1] = pinned end
+    local want_others = math.min(others, n - math.min(lives, LIVE))
+    local want_lives = math.min(lives, n - want_others)
+    local out, has_pinned = {}, false
+    for _, e in ipairs(list) do
+        local live = e.kind == "live"
+        if live and want_lives > 0 then want_lives = want_lives - 1; out[#out + 1] = e
+        elseif not live and want_others > 0 then want_others = want_others - 1; out[#out + 1] = e end
+        if out[#out] == e and e == pinned then has_pinned = true end
+    end
+    if pinned and not has_pinned then out[#out + 1] = pinned end
     return out
 end
 

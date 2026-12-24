@@ -26,6 +26,10 @@ local SHARED = {
     -- destroy never ran and its hold kept the animation cvars at 0, while the main gate could put them back under
     -- it (audit 2026-11-02)
     animgate = true,
+    -- my medical items and my own condition: one per game (treat.lua's copies all read them)
+    meds = true,
+    -- the treat menu and the line under the crosshair: one on the screen, whichever copy shows it (treat.lua)
+    treatmenu = true,
 }
 -- What a mate instance (another guest, seen from a guest) gets its own copy of; the rest is the host link's.
 local PRESENCE = {
@@ -37,6 +41,8 @@ local PRESENCE = {
     downed = true,
     -- another guest's glider on their ghost (glider.lua)
     glider = true,
+    -- treating another guest with my medical items, and theirs on me (treat.lua)
+    treat = true,
 }
 
 local list = {}          -- out tag -> instance

@@ -36,6 +36,11 @@ const REPORT_DAYS = 30;
 const REPORT_MB_PER_DAY = 1024;
 const REPORT_LEVELS = /^(CRITICAL|ERROR|MINOR|INFO)$/;
 const REPORT_NAME = /^\d{10}-(CRITICAL|ERROR|MINOR|INFO)-[0-9A-Z]{8}\.zip$/;
+// The makers' Discord post of a stored report (postReport): within REPORT_POST_S of its upload, once, its summary at most
+// MAX_REPORT_POST; the zip goes along up to MAX_ATTACH (a Discord webhook takes 10 MB a file)
+const REPORT_POST_S = 1800;
+const MAX_REPORT_POST = 32 * 1024;                 // (4000 characters of text sent as UTF-8: up to 12 KB, more escaped)
+const MAX_ATTACH = 9 * 1024 * 1024;
 const MAX_MOTD = 500;
 // Public Realms: anyone may join one from the server list (with its password when it is locked). Those members
 // can only play with whoever hosts it: no hosting, invites or world downloads. They have their own cap, so they
@@ -154,11 +159,11 @@ async function passHash(password, saltHex) {
     return [...bits].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function body(request) {
+async function body(request, max = MAX_JSON) {
     const len = Number(request.headers.get("content-length") || "0");
-    if (len > MAX_JSON) fail(413, "too_large");
+    if (len > max) fail(413, "too_large");
     // (read up to the cap only: a body sent without a length was read whole first)
-    const raw = request.body ? new TextDecoder().decode(await blob(request, MAX_JSON, true)) : "";
+    const raw = request.body ? new TextDecoder().decode(await blob(request, max, true)) : "";
     if (!raw) return {};
     try {
         const v = JSON.parse(raw);
@@ -742,13 +747,18 @@ async function storeReport(env, request) {
     if (len > MAX_REPORT) fail(413, "too_large");
     if (!request.body) fail(400, "empty");
     await limit(env, request, "report");
-    // the day's total is counted before the body is read: an upload that ends up refused still counts
+    // the day's total counts what was stored, added once the upload is in: counted first and given back when refused
+    // (review R12), an upload dropped by its sender could end the worker before the give-back, and a few of those
+    // declaring 90 MB used up the day for every report (and since 1.1.4 the makers' Discord post with it, Sentinel R2).
+    // Uploads at the same moment can pass the cap together, by their size at most.
     const mb = Math.ceil(len / (1024 * 1024));
-    if (await bumpBy(env, "report_mb:all", 24 * 3600, mb) > (Number(env.REPORT_MB_PER_DAY) || REPORT_MB_PER_DAY))
+    if (await hitsNow(env, "report_mb:all", 24 * 3600) + mb > (Number(env.REPORT_MB_PER_DAY) || REPORT_MB_PER_DAY))
         fail(429, "slow_down", "no room for more reports today");
     // streamed into R2 (a worker has 128 MB: a 90 MB report read whole didn't fit), the zip's first bytes checked on
     // the way; FixedLengthStream refuses a body longer or shorter than its Content-Length
     const name = `${now()}-${level}-${randomB32(8)}.zip`, key = reportKey(name);
+    // (the one who stored it gets this once: it lets that report, and no other, be posted to the makers' Discord)
+    const post = randomKey(24), postHash = await sha256hex(post);
     const MAGIC = [0x50, 0x4b, 0x03, 0x04];
     let seen = 0;
     const check = new TransformStream({
@@ -762,17 +772,57 @@ async function storeReport(env, request) {
     const fixed = new FixedLengthStream(len);
     const [piped, put] = await Promise.allSettled([
         request.body.pipeThrough(check).pipeTo(fixed.writable),
-        env.WORLDS.put(key, fixed.readable, { customMetadata: { level } }),
+        env.WORLDS.put(key, fixed.readable, { customMetadata: { level, post: postHash } }),
     ]);
     if (piped.status === "rejected" || put.status === "rejected") {
         try { await env.WORLDS.delete(key); } catch (_) { /* nothing was stored */ }
-        // nothing kept: its share of the day's budget goes back (declared 90 MB of junk used it up: review R12)
-        await bumpBy(env, "report_mb:all", 24 * 3600, -mb);
         const why = piped.status === "rejected" ? piped.reason : put.reason;
         if (why instanceof ApiError) throw why;
         fail(400, "bad_input", "the upload broke off");
     }
-    return json({ name, size: len });
+    await bumpBy(env, "report_mb:all", 24 * 3600, mb);
+    return json({ name, size: len, post });
+}
+
+// The Discord post of a report just stored, made here with the server's own webhook (env.REPORT_WEBHOOK, a secret). The
+// connector posted it itself, so every copy carried the webhook's address: anyone could post to it, and a program
+// holding a Discord webhook that uploads a zip of the PC's files is what password stealers look like - Defender flagged
+// the mod (GitHub #3 / #7). The connector sends the summary it made (scrubbed there) with the token the upload gave it.
+const REPORT_ICON = { CRITICAL: "\u{1F534}", ERROR: "\u{1F7E0}", MINOR: "\u{1F7E1}", INFO: "\u{1F7E2}" };
+const REPORT_COLOR = { CRITICAL: 0xE53935, ERROR: 0xFB8C00, MINOR: 0xFDD835, INFO: 0x43A047 };
+async function postReport(env, request, name) {
+    const key = reportKey(reportName(name));
+    const head = await env.WORLDS.head(key);
+    if (!head) fail(404, "no_report", "no such report");
+    const b = await body(request, MAX_REPORT_POST);
+    const meta = head.customMetadata || {};
+    if (typeof b.post !== "string" || !meta.post || !sameHash(await sha256hex(b.post), meta.post)) fail(403, "forbidden", "not this report's token");
+    if (now() - Math.floor(head.uploaded.getTime() / 1000) > REPORT_POST_S) fail(410, "too_late", "posted only right after the upload");
+    if (await bumpBy(env, `report_post:${name}`, REPORT_DAYS * 24 * 3600, 1) > 1) fail(409, "already_posted");
+    if (!env.REPORT_WEBHOOK) return json({ posted: false });
+    const level = REPORT_LEVELS.test(meta.level || "") ? meta.level : "INFO";
+    const clip = (v, max) => (typeof v === "string" ? v : "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, max);
+    const who = clip(b.who, 120).replace(/\s+/g, " ").trim();
+    const sid = /\((7656\d{13})\)$/.exec(who);
+    const content = `${REPORT_ICON[level]} **${level}** bug report` + (who ? ` from ${who}` : "")
+        + (sid ? `\n[Message them on Steam](<https://steamcommunity.com/profiles/${sid[1]}>)` : "") + `\nFull report: \`${name}\``;
+    const payload = {
+        content, allowed_mentions: { parse: [] },   // (a player name of "@everyone" pings nobody)
+        embeds: [{ title: clip(b.title, 250) || "Bug report", description: clip(b.text, 4000), color: REPORT_COLOR[level] }],
+    };
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    if (head.size <= MAX_ATTACH) {
+        const obj = await env.WORLDS.get(key);
+        if (obj) form.append("files[0]", new Blob([await obj.arrayBuffer()], { type: "application/zip" }), `SurrounSync-${name}`);
+    }
+    let r;
+    try { r = await fetch(env.REPORT_WEBHOOK, { method: "POST", body: form }); } catch (_) { r = null; }
+    if (!r || !r.ok) {
+        await bumpBy(env, `report_post:${name}`, REPORT_DAYS * 24 * 3600, -1);   // (not posted: it may be tried again)
+        fail(502, "discord", r ? `Discord answered ${r.status}` : "Discord not reached");
+    }
+    return json({ posted: true });
 }
 
 async function listReports(env, request) {
@@ -833,6 +883,7 @@ async function route(request, env) {
     if (p[1] === "realms" && p[2] === "public" && p.length === 3 && m === "GET") return listPublic(env, request);
     if (p[1] === "admin" && p[2] === "delist" && p.length === 3 && m === "POST") return delist(env, request);
     if (p[1] === "reports" && p.length === 2 && m === "POST") return storeReport(env, request);
+    if (p[1] === "reports" && p[3] === "post" && p.length === 4 && m === "POST") return postReport(env, request, p[2]);
     if (p[1] === "admin" && p[2] === "reports" && p.length === 3 && m === "GET") return listReports(env, request);
     if (p[1] === "admin" && p[2] === "reports" && p.length === 4) {
         if (m === "GET") return getReport(env, request, p[3]);

@@ -26,7 +26,36 @@ local tag = nil
 local check_in = 0.0
 local failed = 0
 
-function nametag.attach(actor, text, z, size)
+-- their health bar under the name: 0-1 -> its colour (green, yellow under 60 %, red under 30 %)
+local function bar_color(f)
+    if f < 0.3 then return { R = 0.9, G = 0.18, B = 0.12, A = 0.95 } end
+    if f < 0.6 then return { R = 0.95, G = 0.75, B = 0.15, A = 0.95 } end
+    return { R = 0.25, G = 0.85, B = 0.3, A = 0.95 }
+end
+local BAR_W, BAR_H = 64, 5
+
+-- bar: a thin health bar under the text (hidden till nametag.tick has a health to show); without it, or when it
+-- can't be made, the text alone
+local function with_bar(tree, tb)
+    local function new(c) local o; pcall(function() o = StaticConstructObject(StaticFindObject("/Script/UMG." .. c), tree) end); return util.valid(o) and o or nil end
+    local vb, box, pb = new("VerticalBox"), new("SizeBox"), new("ProgressBar")
+    if not (vb and box and pb) then return nil end
+    local ok = pcall(function()
+        vb:AddChildToVerticalBox(tb):SetHorizontalAlignment(2)
+        box:SetWidthOverride(BAR_W)
+        box:SetHeightOverride(BAR_H)
+        box:SetContent(pb)
+        local s = vb:AddChildToVerticalBox(box)
+        s:SetHorizontalAlignment(2)
+        s:SetPadding({ Left = 0, Top = 2, Right = 0, Bottom = 0 })
+        pb:SetPercent(1.0)
+        pb:SetFillColorAndOpacity(bar_color(1.0))
+        box:SetVisibility(1)
+    end)
+    return ok and vb or nil, box, pb
+end
+
+function nametag.attach(actor, text, z, size, bar)
     local wbl, pc = util.cdo(WBL), game.controller()
     local wc = StaticFindObject(WC)
     if not (wbl and util.valid(pc) and util.valid(wc)) then error("UMG not ready") end
@@ -49,7 +78,10 @@ function nametag.attach(actor, text, z, size)
     pcall(function() tb:SetShadowOffset({ X = 1.5, Y = 1.5 }) end)
     pcall(function() local f = tb.Font; f.Size = size or 15; tb:SetFont(f) end)
     pcall(function() tb:SetJustification(1) end)
-    tree.RootWidget = tb
+    local root, box, pb = nil, nil, nil
+    if bar then root, box, pb = with_bar(tree, tb) end
+    if not root then box, pb = nil, nil end
+    tree.RootWidget = root or tb
     local comp
     local xf = { Translation = { X = 0, Y = 0, Z = z or 115 }, Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
                  Scale3D = { X = 1, Y = 1, Z = 1 } }
@@ -61,7 +93,7 @@ function nametag.attach(actor, text, z, size)
     pcall(function() comp:SetDrawAtDesiredSize(true) end)
     pcall(function() comp:SetPivot({ X = 0.5, Y = 1.0 }) end)
     pcall(function() comp:SetWidget(w) end)
-    return { comp = comp, text = tb, name = text, shown = true }
+    return { comp = comp, text = tb, name = text, shown = true, box = box, bar = pb }
 end
 
 function nametag.tick(dt)
@@ -69,10 +101,10 @@ function nametag.tick(dt)
     local g = ghost.get()
     if not g then made_for, tag = nil, nil; return end
     if made_for ~= ghost.generation() and failed < 5 then
-        local ok, res = pcall(nametag.attach, g, link.peer_name(), 115)
+        local ok, res = pcall(nametag.attach, g, link.peer_name(), 115, nil, true)
         if ok then
             made_for, tag = ghost.generation(), res
-            log.info("nametag: '" .. res.name .. "' above the other player")
+            log.info("nametag: '" .. res.name .. "' above the other player" .. (res.bar and ", with a health bar" or ""))
         else
             failed = failed + 1
             made_for = ghost.generation()
@@ -81,6 +113,10 @@ function nametag.tick(dt)
     end
     check_in = check_in - dt
     if not tag then return end
+    -- (hidden at once while my treat menu is up for them: it sits in the middle of the screen, under their tag)
+    local okt, tr = pcall(require, "mirror.treat")
+    local menu = okt and type(tr) == "table" and tr.menu_up and tr.menu_up() or false
+    if menu and tag.shown then tag.shown = false; pcall(function() tag.comp:SetVisibility(false, false) end) end
     local _, talking = require("mirror.voice").talking(dt)
     if check_in > 0 then return end
     check_in = talking and 0.15 or 0.5   -- faster while the speaking icon animates
@@ -90,11 +126,25 @@ function nametag.tick(dt)
         label = label .. "  " .. SPEAK[speak_frame]
     end
     if label ~= tag.name then tag.name = label; pcall(function() tag.text:SetText(FText(label)) end) end
+    -- (their health, treat.lua: the bar in 2 % steps, set only when it moves; hidden while it isn't known)
+    if tag.bar then
+        local f = okt and type(tr) == "table" and tr.health and tr.health() or nil
+        local q = f and math.floor(f * 50 + 0.5) or -1
+        if q ~= tag.hp then
+            tag.hp = q
+            pcall(function()
+                if q < 0 then tag.box:SetVisibility(1); return end
+                tag.bar:SetPercent(q / 50)
+                tag.bar:SetFillColorAndOpacity(bar_color(q / 50))
+                tag.box:SetVisibility(3)
+            end)
+        end
+    end
     if color ~= tag.color then
         tag.color = color
         pcall(function() tag.text:SetColorAndOpacity({ SpecifiedColor = color, ColorUseRule = 0 }) end)
     end
-    local far = not require("mirror.mysettings").on("nametags")
+    local far = menu or not require("mirror.mysettings").on("nametags")
     if not far then
         pcall(function() far = util.dist(util.vec(g:K2_GetActorLocation()), util.vec(game.player():K2_GetActorLocation())) > FAR end)
     end

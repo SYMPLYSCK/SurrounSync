@@ -323,13 +323,16 @@ function slotguard.copy_character_home(coop, own)
         local now = slotguard.stamp(own)
         if not now then return nil, "can't read " .. own .. "\\Slot.sav right now" end
         if now ~= t.own_stamp then
-            local f, e = backups.take{ slot = own, from = coop, kind = "character", reason = "co-op character not applied" }
+            local f, e = backups.take{ slot = own, from = coop, kind = "character", reason = "co-op character not applied", session = t }
             if not f then return nil, e end
             backups.take{ slot = own, reason = "before going home" }
             log.warn("slotguard: " .. own .. " was saved after the join - the co-op character was NOT copied over it (kept in backup " .. f .. ")")
             return "kept"
         end
     end
+    -- (the character coming home stays in Backups too: if the own save loses it later, it can be brought back)
+    local lf, le = backups.take_live({ own = own, coop = coop, home = t.home }, "co-op character, leaving")
+    if not lf then log.warn("slotguard: the co-op character coming home isn't backed up (" .. tostring(le) .. ")") end
     local f, e = backups.take{ slot = own, reason = "before going home" }
     if not f then return refuse("copy_character_home", "no backup of " .. own .. " (" .. tostring(e) .. ")") end
     local set, gerr = gather(character_pairs(coop, own))
@@ -356,7 +359,7 @@ function slotguard.drop_stray(slot)
         return refuse("drop_stray", slot .. " holds a save - left alone")
     end
     if not savefs.dir_exists(dir(slot)) then return false end
-    os.remove(dir(slot) .. "\\Thumb.sav")
+    savefs.remove(dir(slot) .. "\\Thumb.sav")
     local ok = savefs.rmdir_empty(dir(slot))
     if ok then slotguard.relist_due = true end
     log.info("slotguard: " .. (ok and "removed" or "couldn't remove (not empty)") .. " the empty new save " .. slot)

@@ -103,12 +103,26 @@ foreach ($f in Get-ChildItem $P -Recurse -File) {
 $za.Dispose(); $fs.Close()
 
 $ReportTarget = & (Join-Path $PSScriptRoot 'report-target.ps1') | Select-Object -Last 1
+# The exe's file details (name, maker, version), as the connector's (build-bridge.ps1): a program without any is one
+# more thing antivirus counts against it
+$NumVersion = ([regex]::Match($Version, '^[0-9]+(\.[0-9]+){0,3}')).Value
+$Info = Join-Path $Stage 'SetupAssemblyInfo.cs'
+Set-Content $Info -Encoding ascii -Value @(
+    'using System.Reflection;'
+    '[assembly: AssemblyTitle("SurrounSync setup")]'
+    '[assembly: AssemblyDescription("Installs, updates and uninstalls the SurrounSync co-op mod for SurrounDead")]'
+    '[assembly: AssemblyProduct("SurrounSync")]'
+    '[assembly: AssemblyCompany("Jayden Munroe")]'
+    '[assembly: AssemblyCopyright("Copyright (c) 2026 Jayden Munroe")]'
+    "[assembly: AssemblyVersion(`"$NumVersion`")]"
+    "[assembly: AssemblyFileVersion(`"$NumVersion`")]"
+    "[assembly: AssemblyInformationalVersion(`"$Version`")]")
 $Out = Join-Path $Dist 'SurrounSyncSetup.exe'
 & $Csc /nologo /optimize+ /platform:anycpu /target:winexe "/out:$Out" `
     "/win32icon:$(Join-Path $Repo 'installer\SurrounSync.ico')" "/resource:$Zip,payload.zip" "/resource:$(Join-Path $Repo 'installer\SurrounSync.png'),logo.png" `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll `
     /r:System.IO.Compression.FileSystem.dll /r:Microsoft.VisualBasic.dll `
-    (Join-Path $Repo 'installer\Setup.cs') (Join-Path $Repo 'bridge\Common.cs') (Join-Path $Repo 'bridge\Diagnose.cs') $ReportTarget
+    (Join-Path $Repo 'installer\Setup.cs') (Join-Path $Repo 'bridge\Common.cs') (Join-Path $Repo 'bridge\Diagnose.cs') $ReportTarget $Info
 if ($LASTEXITCODE -ne 0) { throw "csc failed (setup)" }
 # the same files as a plain zip + version.json, for other installers (tools/make-modzip.py)
 python -I (Join-Path $PSScriptRoot 'make-modzip.py') $P $Dist

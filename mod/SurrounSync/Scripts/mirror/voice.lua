@@ -9,6 +9,11 @@ local notify = require("mirror.notify")
 local voice = {}
 
 local KEY_VK = 0x56
+-- Push to talk is read here, from the game's own input (held in this game while it has focus): the connector read the
+-- keyboard itself, which antivirus counts against it as a keylogger's habit (GitHub #3 / #7). While it's held, "talk"
+-- in the file counts up every WRITE_S; the connector lets go when it stops moving for 1 s (a frozen or closed game).
+local TALK_KEY = "V"
+local talk_held, talk_n = false, 0
 local VOLUMES = { 100, 60, 30 }
 -- on/off and volume belong to the player, not to one link (more than two players: every copy sees this)
 local st = require("mirror.peers").shared("voice", { on = false, vol_i = 1 })
@@ -72,8 +77,9 @@ local function write_file()
             more[#more + 1] = string.format(" dist_%s %.1f walkie_%s %d", inst.tag, v.distance(), inst.tag, v.walkie() and 1 or 0)
         end
     end)
-    local text = string.format("on %d key %d volume %d dist %.1f walkie %d", st.on and 1 or 0, KEY_VK, VOLUMES[st.vol_i],
-        distance_m(), voice.walkie() and 1 or 0) .. table.concat(more)
+    if talk_held then talk_n = talk_n + 1 end
+    local text = string.format("on %d key %d volume %d dist %.1f walkie %d talk %d", st.on and 1 or 0, KEY_VK, VOLUMES[st.vol_i],
+        distance_m(), voice.walkie() and 1 or 0, talk_held and talk_n or 0) .. table.concat(more)
     if text == written then return end
     -- whole file or none: the bridge read "dist 1" out of a half-written "dist 12.3" (a volume blip)
     local path = link.dir() .. "\\mirror_voice.txt"
@@ -88,9 +94,13 @@ end
 function voice.tick(dt)
     -- one file for the bridge, written by the main link: "dist" = it, "dist_<tag>" = every other player's link
     if (link.tags and link.tags()) then return end
+    local held = st.on and game.key_down(TALK_KEY) or false
+    if held ~= talk_held then talk_held, write_in = held, 0 end   -- (pressed or let go: written now)
     write_in = write_in - dt
     if write_in <= 0 then write_file() end
-    -- phase1 naps until the next write (a toggle or volume change is written at most WRITE_S later)
+    -- voice on: every frame (the key); off: phase1 naps until the next write (a toggle or volume change is written at
+    -- most WRITE_S later)
+    if st.on then return nil end
     return write_in
 end
 

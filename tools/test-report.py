@@ -11,7 +11,7 @@ CSC = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), r"Microsoft.NET\Fram
 work = tempfile.mkdtemp(prefix="test-report-")
 stub = os.path.join(work, "ReportTarget.cs")
 with open(stub, "w") as f:
-    f.write('namespace SurrounSyncShared { static class ReportTarget { public const string Webhook = ""; } }\n')
+    f.write('namespace SurrounSyncShared { static class ReportTarget { public const string Store = ""; } }\n')
 exe = os.path.join(work, "test-report.exe")
 cmd = [CSC, "/nologo", "/target:exe", "/out:" + exe,
        "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:Microsoft.VisualBasic.dll", "/r:System.Core.dll", "/r:System.Windows.Forms.dll",

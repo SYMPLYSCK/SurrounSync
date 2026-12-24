@@ -339,9 +339,22 @@ local function pump_all()
     hurts:pump(on_hurt_msg)
 end
 
+-- The player's own lasers (a holstered gun's switched off, the one in hand lit while aiming) are one per game, not per
+-- link: with more players every guest's copy of this module ran them again - two to three scans a frame on the host
+-- (report 2026-12-02, f.aim 14 ms a frame with 2 guests). One copy runs them; another takes over once it stops ticking.
+local own_lasers = require("mirror.peers").shared("fire.own_lasers")
+local function runs_own_lasers()
+    local f = util.frame()
+    if own_lasers.by ~= fire and own_lasers.at and own_lasers.at >= f - 1 then return false end
+    own_lasers.by, own_lasers.at = fire, f
+    return true
+end
+
 function fire.tick(dt)
-    if cfg and cfg.fix_stuck_lasers then perf.run("f.lasers", util.safe, fix_lasers, "fire.lasers", dt) end
-    if cfg and cfg.lasers_follow_aim then perf.run("f.aim", util.safe, lasers_follow_aim, "fire.laser_aim", dt) end
+    if runs_own_lasers() then
+        if cfg and cfg.fix_stuck_lasers then perf.run("f.lasers", util.safe, fix_lasers, "fire.lasers", dt) end
+        if cfg and cfg.lasers_follow_aim then perf.run("f.aim", util.safe, lasers_follow_aim, "fire.laser_aim", dt) end
+    end
     if not (cfg and cfg.ghost.mirror_fire) then return end
     check_in = check_in - dt
     if check_in <= 0 then
@@ -415,13 +428,19 @@ function fire.init(c, r)
 end
 
 local was_ads, driven = false, {}
+-- (made once: four closures a laser a scan were Lua churn on top of the engine calls)
+local function parent_of(a) return a:GetAttachParentActor() end
+local function owner_of(a) return a:GetOwner() end
+local function socket_of(a) return a:K2_GetRootComponent().AttachSocketName:ToString() end
+local function laser_lit(l) return l.NS_LaserSight:IsActive() == true end
 local function laser_in_hand(l, p)
-    local weapon, holder, socket
-    pcall(function() weapon = l:GetAttachParentActor() end)
-    if not util.valid(weapon) then pcall(function() weapon = l:GetOwner() end) end
-    pcall(function() holder = weapon:GetAttachParentActor() end)
-    pcall(function() socket = weapon:K2_GetRootComponent().AttachSocketName:ToString() end)
-    return util.same(holder, p) and socket ~= nil and socket:lower():find("hand", 1, true) ~= nil
+    local ok, weapon = pcall(parent_of, l)
+    if not (ok and util.valid(weapon)) then ok, weapon = pcall(owner_of, l) end
+    if not (ok and util.valid(weapon)) then return false end
+    local hok, holder = pcall(parent_of, weapon)
+    if not (hok and util.same(holder, p)) then return false end
+    local sok, socket = pcall(socket_of, weapon)
+    return sok and type(socket) == "string" and socket:lower():find("hand", 1, true) ~= nil
 end
 local function laser_off(l)
     pcall(function() l.NS_LaserSight:Deactivate() end)
@@ -451,12 +470,16 @@ local function aim_beams()
         if util.valid(l) then pcall(aim_beam, l) end
     end
 end
-local function scan_in_hand(p, fresh)
+-- lit_only (not aiming): only a lit laser has anything to be done (switched off if in hand) - one call each instead of
+-- the hand check's 4-5 for every laser in the world
+local function scan_in_hand(p, fresh, lit_only)
     for i = #in_hand, 1, -1 do in_hand[i] = nil end
     for i = 1, #LASERS do
         if fresh then laser_list[i] = lasers(i) end
         for _, l in ipairs(laser_list[i] or {}) do
-            if util.valid(l) and laser_in_hand(l, p) then in_hand[#in_hand + 1] = l end
+            if util.valid(l) and (not lit_only or select(2, pcall(laser_lit, l)) == true) and laser_in_hand(l, p) then
+                in_hand[#in_hand + 1] = l
+            end
         end
     end
 end
@@ -484,7 +507,7 @@ lasers_follow_aim = function(dt)
         return
     end
     refresh_in = LASER_REFRESH
-    perf.run("f.aim.scan", scan_in_hand, p, false)
+    perf.run("f.aim.scan", scan_in_hand, p, false, not ads)
     if ads and changed and #in_hand == 0 then perf.run("f.aim.find", scan_in_hand, p, true) end
     local keep = {}
     for _, l in ipairs(in_hand) do

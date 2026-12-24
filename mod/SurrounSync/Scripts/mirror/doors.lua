@@ -6,6 +6,19 @@ local link = require("mirror.link")
 
 local doors = {}
 
+-- Garage doors you build (decompiled; GarageDoor2 is new in game build 27632406, GarageDoor was never synced):
+-- OnInteractBuildable plays the door's montage up or down by Opened? (set when it ends, 1.83 s on; a press while it
+-- moves does nothing), but only while PoweredOn?, else it tells this screen the door has no power. It moved in the
+-- other player's game, so here it moves too: PoweredOn? is held for that one call (checked before the montage).
+local function garage_press(o)
+    local was = o["PoweredOn?"]
+    o["PoweredOn?"] = true
+    local ok, err = pcall(function() o:OnInteractBuildable(require("mirror.ghost").get()) end)
+    o["PoweredOn?"] = was
+    if not ok then error(err) end
+end
+local GARAGE = { flag = "Opened?", closed_when = false, open = garage_press, close = garage_press }
+
 local KINDS = {
     BP_LockedDoor_C            = { flag = "Closed?", closed_when = true, toggle = "Event_Door", lock = "IsLocked?" },
     BP_WarehouseDoors_C        = { flag = "IsClosed", closed_when = true, toggle = "Event_Door" },
@@ -42,11 +55,16 @@ local KINDS = {
     Buildable_WoodenGate_C     = { flag = "IsClosed", closed_when = true, toggle = "Event_OpenDoor", dot = true },
     Buildable_BunkerDoor_C     = { flag = "IsClosed", closed_when = true, toggle = "Event_OpenDoor", dot = true },
     Buildable_BarricadedMetalDoor_C = { flag = "IsClosed", closed_when = true, toggle = "Event_OpenDoor", dot = true },
+    Buildable_GarageDoor_C     = GARAGE,
+    Buildable_GarageDoor2_C    = GARAGE,
     -- Bunker entrances: the keycard scanner calls CallInteractOnObject on its doors (Open? flips when the
     -- door has finished moving). The scanner itself: only whether its keycard was used (the use eats it).
     BP_DoubleBunkerDoor_C          = { flag = "Open?", closed_when = false, toggle = "CallInteractOnObject" },
     BP_LargeBunkerEntrance_C       = { flag = "Open?", closed_when = false, toggle = "CallInteractOnObject" },
     BP_LargeBunkerEntrance_Small_C = { flag = "Open?", closed_when = false, toggle = "CallInteractOnObject" },
+    -- game build 27632406's bunker garage doors (decompiled): CallInteractOnObject plays DoorTimeline, or reverses it
+    -- when Open?; each update sets Open? by the way it runs; their power events do nothing
+    BP_BunkerGarageDoors_C         = { flag = "Open?", closed_when = false, toggle = "CallInteractOnObject" },
     BP_BunkerScanner_C             = { lock = "KeycardRequired?" },
     -- Keycard doors (player report 2026-10-27: one area's doors took a keycard on each game). BP_KeycardDoor uses
     -- up a keycard on every opening and closes itself 30 min later; MC_OpenDoor(actor) only plays the opening

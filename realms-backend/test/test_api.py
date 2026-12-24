@@ -326,6 +326,13 @@ def report_checks():
         check("refused junk doesn't use up the day's report budget", all(t in (400, 500) for t in tries) and ok[0] == 200, (tries, ok[0]))
         if ok[0] == 200 and os.environ.get("REALMS_ADMIN_TOKEN"):
             call("DELETE", "/v1/admin/reports/" + j(ok).get("name", "x"), headers={"authorization": "Admin " + os.environ["REALMS_ADMIN_TOKEN"]})
+        # what is stored does count (it's added once the upload is in, Sentinel R2): 30 MB in, the next 30 MB has no room
+        big = b"PK\x03\x04" + bytes(30 * 1024 * 1024 - 4)
+        first = call("POST", "/v1/reports", raw=big, headers={"cf-connecting-ip": "198.51.100.231", "x-report-level": "INFO"})
+        second = call("POST", "/v1/reports", raw=big, headers={"cf-connecting-ip": "198.51.100.232", "x-report-level": "INFO"})
+        check("stored reports count against the day's budget", first[0] == 200 and second[0] == 429, (first[0], second[0]))
+        if first[0] == 200 and os.environ.get("REALMS_ADMIN_TOKEN"):
+            call("DELETE", "/v1/admin/reports/" + j(first).get("name", "x"), headers={"authorization": "Admin " + os.environ["REALMS_ADMIN_TOKEN"]})
     s = put(zipb)
     name = j(s).get("name", "")
     check("a report zip is stored", s[0] == 200 and name.endswith(".zip") and "-CRITICAL-" in name and j(s).get("size") == len(zipb), s)
@@ -353,6 +360,68 @@ def report_checks():
         check("...and deletes it", d[0] == 200 and call("GET", "/v1/admin/reports/" + name, headers=adm)[0] == 404, d)
     codes = [put(zipb, "INFO")[0] for _ in range(6)]
     check("one address stores at most 6 a day", 429 in codes, codes)
+
+
+def report_post_checks():
+    """A stored report's Discord post is made here with the server's webhook (REPORT_WEBHOOK, a secret: the connector no
+    longer carries one), once, with the token its upload gave. With REALMS_TEST_HOOK_PORT set (the server run with
+    --var REPORT_WEBHOOK:http://127.0.0.1:<port>/hook) a stand-in Discord on that port checks what is posted."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    zipb = b"PK\x03\x04" + os.urandom(5000) + b"PK\x05\x06" + b"\0" * 18
+    ip = {"cf-connecting-ip": "198.51.100.%d" % (int(time.time()) % 10 + 240)}
+    s = call("POST", "/v1/reports", raw=zipb, headers=dict(ip, **{"x-report-level": "ERROR"}))
+    name, tok = j(s).get("name", "x"), j(s).get("post", "")
+    check("the upload gives a post token", s[0] == 200 and len(tok) >= 32, s)
+    path = "/v1/reports/%s/post" % name
+    summary = {"post": tok, "title": "Freeze", "text": "**What happened:** froze", "who": "@everyone Bob (%s)" % STEAM_B}
+    check("a wrong token posts nothing", call("POST", path, dict(summary, post="A" * 32), headers=ip)[0] == 403)
+    check("no token posts nothing", call("POST", path, {"title": "x"}, headers=ip)[0] == 403)
+    check("a report that isn't there", call("POST", "/v1/reports/1700000000-INFO-AAAAAAAA.zip/post", summary, headers=ip)[0] == 404)
+    check("a path in the name is refused", call("POST", "/v1/reports/..%2Frealms%2Fx/post", summary, headers=ip)[0] in (400, 404))
+    port = os.environ.get("REALMS_TEST_HOOK_PORT")
+    if not port:
+        p = call("POST", path, summary, headers=ip)
+        check("no webhook on the server: stored, not posted", p[0] == 200 and j(p).get("posted") is False, p)
+        return
+    got, answer = [], [500]
+
+    class Hook(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append(self.rfile.read(int(self.headers.get("content-length") or 0)))
+            self.send_response(answer[0])
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", int(port)), Hook)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        p = call("POST", path, summary, headers=ip)
+        check("Discord failing: 502, and it may be tried again", p[0] == 502 and len(got) == 1, (p, len(got)))
+        answer[0] = 204
+        p = call("POST", path, summary, headers=ip)
+        check("posted", p[0] == 200 and j(p).get("posted") is True, p)
+        body = got[-1] if got else b""
+        payload = {}
+        try:
+            i = body.index(b'name="payload_json"')
+            st = body.index(b"\r\n\r\n", i) + 4
+            payload = json.loads(body[st:body.index(b"\r\n--", st)])
+        except ValueError:
+            pass
+        content = payload.get("content", "")
+        check("the post names the stored report, its level and who sent it",
+              name in content and "**ERROR**" in content and "Bob" in content, content)
+        check("a player name can't ping anyone (no mentions)", payload.get("allowed_mentions") == {"parse": []}, payload.get("allowed_mentions"))
+        check("one click to message them on Steam", "steamcommunity.com/profiles/" + STEAM_B in content, content)
+        emb = (payload.get("embeds") or [{}])[0]
+        check("the summary is the embed", emb.get("title") == "Freeze" and "froze" in emb.get("description", "")
+              and emb.get("color") == 0xFB8C00, emb)
+        check("the zip goes along", zipb in body, len(body))
+        check("posted once only", call("POST", path, summary, headers=ip)[0] == 409 and len(got) == 2, len(got))
+    finally:
+        srv.shutdown()
 
 
 def main():
@@ -469,6 +538,7 @@ def main():
     public_server_list()
     security_checks()
     report_checks()
+    report_post_checks()
 
     # rate limit on invite guessing (20 an hour per IP)
     codes = [call("POST", "/v1/invites/redeem", {"invite": "0000-0000-0000-0000", "steam_id": STEAM_C, "player_name": "Eve"})[0]

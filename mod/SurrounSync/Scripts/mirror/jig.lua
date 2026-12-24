@@ -86,6 +86,11 @@ local function rolled_stat(r)
     end
     return new_stat(r.tag, "None", lo, hi, r.txt)
 end
+-- an asset's fixed ItemStats as read once: { tag = "Jig.ConsumableStat.Medical", min, max, .. } (treat.lua's meds)
+function jig.fixed_stats(asset)
+    if not util.valid(asset) then return {} end
+    return raw_stats(asset).fixed
+end
 function jig.base_stats(asset)
     if not util.valid(asset) then return {} end
     local raw = raw_stats(asset)
@@ -834,6 +839,28 @@ function jig.containers_in(comp, holder_uid) return containers_of(comp, holder_u
 
 function jig.generate(comp)
     return pcall(function() comp:InitializeJigComponent() end)
+end
+
+-- path -> count of everything in comp: only each item's asset and count are read (a quarter of contents_of's time
+-- and less than half its garbage, kit 2026-12-23), each asset's path once per paths table (address -> path, the
+-- caller's: a fresh one after a world load)
+function jig.item_counts(comp, paths)
+    local out = {}
+    pcall(function()
+        util.each(comp.MainJigContainers, function(_, c)
+            util.each(c:get()[ITEMS], function(_, el)
+                pcall(function()
+                    local info = el:get()[INFO]
+                    local id = info[ITEM_ID]
+                    local a = id:GetAddress()
+                    local path = paths[a]
+                    if path == nil then path = jig.full_path(id) or false; paths[a] = path end
+                    if path then out[path] = (out[path] or 0) + (info[COUNT] or 1) end
+                end)
+            end)
+        end)
+    end)
+    return out
 end
 
 function jig.count_of_item(comp, da)

@@ -152,7 +152,9 @@ local function tick(dt)
     end
     if list_in <= 0 then
         list_in = LIST_S
-        patch_list(item)
+        -- (only an item the game instance keeps: the list's own entry is suspected of not keeping it from the GC - a
+        -- guest crashed on the next pass after a join's world load, report 2026-12-21; see modrecipe keep_found)
+        if recipe.kept() then patch_list(item) end
     end
     if look_in <= 0 then
         look_in = LOOK_S

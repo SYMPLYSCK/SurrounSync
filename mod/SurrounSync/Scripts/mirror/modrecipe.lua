@@ -53,6 +53,7 @@ function modrecipe.new(spec)
     for _, p in ipairs(spec.also or {}) do paths[#paths + 1] = p end
     local check_in, pinned_gi, pinned, said = 0, nil, {}, {}
     local load_at, load_wait = -100, LOAD_S
+    local kept_all, keep_retry = false, -100
 
     local function once(key, msg)
         if said[key] then return end
@@ -135,7 +136,30 @@ function modrecipe.new(spec)
         return true
     end
 
+    -- Every tick until all are kept (a miss is util.find's cache): an item found by anyone (armory puts it on the gun's
+    -- mag list) is kept in that same tick. Kept only at the next 10 s check, a join's world load came first in both
+    -- crashing joins of report 2026-12-21: the item was not in memory after the load and the guest crashed in armory's
+    -- tick 2 s later; the join where it was kept first did not crash. (Suspected: the list's entry doesn't keep it from
+    -- the GC, and the next pass over the list read the freed item.)
+    local function keep_found()
+        if kept_all and util.valid(pinned_gi) then return end
+        local t = os.clock()
+        if t < keep_retry then return end
+        local all, failed = true, false
+        for _, p in ipairs(paths) do
+            if not (pinned[p] and util.valid(pinned_gi)) then
+                local o = util.find(p)
+                if o then pin(o, p); failed = failed or not pinned[p] end
+                all = all and pinned[p] == true
+            end
+        end
+        kept_all = all
+        -- (found but not kept - no game instance: pin's FindFirstOf walks every object, so not every frame)
+        if failed then keep_retry = t + 1.0 end
+    end
+
     function r.tick(dt)
+        util.safe(keep_found, tag .. ".keep")
         check_in = check_in - dt
         if check_in > 0 then return end
         check_in = CHECK_S
@@ -156,8 +180,12 @@ function modrecipe.new(spec)
         if dt_obj then add_recipe(dt_obj, item) end
     end
 
+    -- true when the game instance keeps the item (it can't be collected under whoever else holds it)
+    function r.kept() return pinned[spec.item] == true and util.valid(pinned_gi) end
+
     function r.reset()
         check_in, pinned_gi, pinned, said, load_at, load_wait = 0, nil, {}, {}, -100, LOAD_S
+        kept_all, keep_retry = false, -100
         r.stats.added, r.stats.asked = 0, 0
     end
 

@@ -69,6 +69,13 @@ util.safe(function() require("mirror.radio").init() end, "radio.init")
 -- event site classes kept loaded from every map load on (a guest needs the host's, prefabs.lua)
 util.safe(function() require("mirror.prefabs").watch() end, "prefabs.watch")
 
+-- copies of the character played in a co-op or Realm save while the session runs (Backups)
+util.safe(function()
+    local charsnap, game = require("mirror.charsnap"), require("mirror.game")
+    charsnap.configure(cfg)
+    game.on_tick(function(dt) util.safe(charsnap.tick, "charsnap.tick", dt) end)
+end, "charsnap.init")
+
 local menu = require("mirror.menu")
 if role == "auto" then
     local link = require("mirror.link")

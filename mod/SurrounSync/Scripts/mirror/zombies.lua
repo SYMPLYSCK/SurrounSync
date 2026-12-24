@@ -810,6 +810,8 @@ local function host_tick(dt)
                     else
                         st.arch, st.bones, st.eyes = arch_of(z, a), bones_of(z), eyes_of(z)
                         if st.eyes == 1 and arch_hooks.moon.seen[a] then st.eyes = 2 end
+                        -- game build 27632406: each zombie rolls its mesh's width and height (RandomScale, 0.9-1.15)
+                        pcall(function() local s = z.Mesh.RelativeScale3D; st.sw, st.sh = tonumber(s.X), tonumber(s.Z) end)
                     end
                     statics[id] = st
                 end) end
@@ -868,7 +870,12 @@ local function host_tick(dt)
                 end
                 if st.arch then
                     local x = st.xline
-                    if not x then x = string.format("X %d %d %d %d", id, st.arch, st.bones, st.eyes); st.xline = x end
+                    if not x then
+                        x = string.format("X %d %d %d %d", id, st.arch, st.bones, st.eyes)
+                        -- (its size after them: an older guest reads the first four)
+                        if st.sw and st.sh then x = x .. string.format(" %.3f %.3f", st.sw, st.sh) end
+                        st.xline = x
+                    end
                     if key or zr.k.kx[id] ~= x then
                         n_lines = n_lines + 1
                         lines[n_lines] = x
@@ -1457,6 +1464,15 @@ local function sync_look(id, c, e)
     end
     keep_look(id, c, e)
     if not x then return end
+    -- the host zombie's size (the copy rolled its own when its mesh loaded; an older host sends none)
+    local sw, sh = x.sw, x.sh
+    if sw and sh and sw > 0.25 and sw < 4 and sh > 0.25 and sh < 4 then
+        local cw, ch
+        pcall(function() local s = z.Mesh.RelativeScale3D; cw, ch = tonumber(s.X), tonumber(s.Z) end)
+        if not (cw and ch and math.abs(cw - sw) < 0.005 and math.abs(ch - sh) < 0.005) then
+            perf.run("z.look.size", function() pcall(function() z.Mesh:SetRelativeScale3D({ X = sw, Y = sw, Z = sh }) end) end)
+        end
+    end
     local have = bones_of(z)
     if have ~= x.bones then perf.run("z.look.bones", function()
         for i = 1, #BONES do
@@ -1544,6 +1560,10 @@ function zr.v.parse(body, dict, ents, lk, xl, hh, hb, base, kdict, order)
     end
     for xid, a, b, ey in body:gmatch("\nX (%d+) (%d+) (%d+) (%d+)") do
         xl[tonumber(xid)] = { arch = tonumber(a), bones = tonumber(b), eyes = tonumber(ey) }
+    end
+    for xid, w, h in body:gmatch("\nX (%d+) %d+ %d+ %d+ ([%d%.]+) ([%d%.]+)") do
+        local x = xl[tonumber(xid)]
+        if x then x.sw, x.sh = tonumber(w), tonumber(h) end
     end
     for i1, c1, m1, t1, x, y, z, yw, vx, vy, vz, mo, mp, dd in body:gmatch(
             "\nZ (%d+) (%d+) (%d+) (%d+) (%S+) (%S+) (%S+) (%S+) (%S+) (%S+) (%S+) (%d+) (%S+) (%d)") do
@@ -2700,9 +2720,15 @@ function rad.take_back(amount)
     pcall(function() cur = rad.comp.CurrentRadiation end)
     if type(cur) ~= "number" or cur >= rad.seen then return end
     local back = math.min(rad.seen - cur, amount)
+    -- (the HUD and the Geiger as DecreaseRadiation(0) did; since game build 27632406 that also re-arms its 15 / 5
+    -- warnings, so the host's real blast warned a second time)
     pcall(function()
-        rad.comp.CurrentRadiation = cur + back
-        rad.comp:DecreaseRadiation(0)
+        local v, c = cur + back, rad.comp
+        c.CurrentRadiation = v
+        pcall(function() c:GetOwner():SendRadiationToClient(v) end)
+        pcall(function()
+            if util.valid(c.Geiger) then c.Geiger:SetVolumeMultiplier(math.max(0, (c.MaxRadiation - v) / 100)) end
+        end)
     end)
     log.info(string.format("zombies: took back %.2f radiation from a copy", back))
 end

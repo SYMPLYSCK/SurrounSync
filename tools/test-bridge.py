@@ -105,7 +105,7 @@ def hammer(path, stop):
 
 # each group starts from empty folders, so the groups run side by side, each in its own process on its own port
 # (one after another the suite took 163 s, ~30 of it the longest group). --group 11 (or 11,12b) runs only those.
-GROUPS = ("1", "3", "6", "6b", "8", "11", "11b", "11c", "12", "12b")
+GROUPS = ("1", "3", "6", "6b", "8", "11", "11b", "11c", "12", "12b", "13", "13b")
 
 
 def run_all():
@@ -668,6 +668,165 @@ def main():
             lua_write(os.path.join(H, "mirror_bridge_cmd.txt"), "host")
             check(wait_for(lambda: "request 1002" in log_of(H, "mirror_lobby.txt"), 20), "the host comes up: the request arrives")
             check(wait_for(lambda: "reach fail" not in log_of(G, "mirror_lobby.txt"), 10), "...and the guest's lobby no longer says it can't be reached")
+
+        if want("13"):
+            # upgrade 2026-12-23: a bug report held only its own player's files; the other player's side of the same
+            # moment came only if they sent a report too
+            print("15. a bug report carries the other player's recent log, fetched over the link")
+            import zipfile
+            H, G = os.path.join(base, "rep_host"), os.path.join(base, "rep_guest")
+            HW, GW, OUT, LOC = (os.path.join(base, n) for n in ("rep_host_w64", "rep_guest_w64", "rep_out", "rep_local"))
+            for d in (H, G, HW, GW, OUT, LOC):
+                os.makedirs(d)
+            for w in (HW, GW):
+                open(os.path.join(w, "SurrounDead-Win64-Shipping.exe"), "wb").close()
+            # (Sentinel R7: the log holds earlier sessions with other people - their chat, Steam ids - so only what the
+            # host logged since the guest connected may go to it)
+            before = "".join("11:00:%02d [INFO] chat: someone else said secret %06d before the join\n" % (i % 60, i) for i in range(2000))
+            with open(os.path.join(HW, "mirror_log.txt"), "wb") as f:
+                f.write(before.encode())
+            with open(os.path.join(GW, "mirror_log.txt"), "wb") as f:
+                f.write(b"12:00:00 [INFO] the guest's own line\n")
+
+            def host_logs(text):
+                with open(os.path.join(HW, "mirror_log.txt"), "ab") as f:
+                    f.write(text.encode())
+
+            def renv(w, wait):
+                return dict(os.environ, SURROUNSYNC_TEST_WIN64=w, SURROUNSYNC_TEST_REPORT_OUT=OUT, SURROUNSYNC_TEST_LOCAL=LOC,
+                            SURROUNSYNC_TEST_PEERLOG_WAIT_MS=wait, SURROUNSYNC_TEST_PEERLOG_EVERY_MS="8000")
+
+            def zips():
+                return sorted(f for f in os.listdir(OUT) if f.endswith(".zip"))
+
+            def report(text, n):
+                lua_write(os.path.join(G, "mirror_bridge_cmd.txt"), "report " + text)
+                ok = wait_for(lambda: len(zips()) == n and zips()[-1] in log_of(G, "mirror_lobby.txt"), 30)
+                if not ok:
+                    return None, None, None
+                with zipfile.ZipFile(os.path.join(OUT, zips()[-1])) as z:
+                    names = z.namelist()
+                    plog = [z.read(x).decode("utf-8") for x in names if x.startswith("partner/")]
+                    return names, plog, z.read("report.txt").decode("utf-8", "replace")
+
+            procs.append(start("auto", H, env=renv(HW, "8000")))
+            procs.append(start("auto", G, env=renv(GW, "3000")))
+            check(wait_for(lambda: "role idle" in log_of(G, "mirror_lobby.txt"), 10), "(setup) the guest's bridge is up")
+            t0 = time.time()
+            names, plog, rep = report("alone", 1)
+            check(names is not None and plog == [] and "Only this player's" not in (rep or "x") and time.time() - t0 < 10,
+                  "not in a session: the report is made at once, nobody asked (%.1f s)" % (time.time() - t0))
+            check(names is not None and "game/mirror_log.txt" in names, "...with this player's own log")
+            lua_write(os.path.join(G, "mirror_bridge_cmd.txt"), "join 0")
+            put_blob(G, "hello", "guest", "guest hello")
+            put_blob(G, "req", "guest", "join 1")
+            time.sleep(1.0)
+            lua_write(os.path.join(H, "mirror_bridge_cmd.txt"), "host")
+            put_blob(H, "hello", "host", "host hello")
+            check(wait_for(lambda: "request 1002" in log_of(H, "mirror_lobby.txt"), 15), "(setup) the guest asks to join")
+            lua_write(os.path.join(H, "mirror_bridge_cmd.txt"), "accept 1002")
+            check(wait_for(lambda: get_blob(G, "hello", "host"), 15) == "host hello", "(setup) joined")
+            time.sleep(0.5)
+            host_logs("12:30:00 [INFO] the first line after the join\n"
+                      "12:30:01 [INFO] mail me at someone@example.com token=hunter22secret\n12:30:02 [INFO] the host's last line\n")
+            t2 = time.time()
+            names, plog, rep = report("the zombies froze", 2)
+            check(names is not None and len(plog) == 1, "in a session: the report holds the host's log (%s)" % (names,))
+            text = plog[0] if plog else ""
+            check(text.startswith("12:30:00 [INFO] the first line after the join\n") and text.endswith("the host's last line\n"),
+                  "...what it logged since the guest connected, from its first line (%r)" % text[:80])
+            check(len(before) > 100 * 1024 and "before the join" not in text, "...none of the lines before (another session's chat)")
+            check(text != "" and "someone@example.com" not in text and "hunter22secret" not in text, "...scrubbed")
+            check("recent SurrounSync log of" in (rep or ""), "report.txt says whose log it holds")
+            check("sent the end of my SurrounSync log" in log_of(H, "mirror_bridge.log"), "the host's own log says it sent it, and to whom")
+            names, plog, rep = report("again at once", 3)
+            check(names is not None and plog == [] and "no answer in time" in (rep or ""),
+                  "asked again within 8 s (15 s in the game): no second copy, the report says it got no answer (%.1f s)" % (time.time() - t2))
+            check("again within 8 s - not sent" in log_of(H, "mirror_bridge.log"), "...the host's log says why")
+            host_logs("".join("12:31:%02d [INFO] host line %06d after the join\n" % (i % 60, i) for i in range(8000))
+                      + "12:59:59 [INFO] the host's newest line\n")
+            time.sleep(max(0.0, t2 + 9 - time.time()))
+            names, plog, rep = report("later", 4)
+            text = plog[0] if plog else ""
+            check(len(plog) == 1 and text.startswith("12:31:") and text.endswith("the host's newest line\n")
+                  and 250 * 1024 < len(text.encode()) <= 256 * 1024 and "before the join" not in text,
+                  "more than 256 KB since then: its last 256 KB, from a whole line (%d KB)" % (len(text) // 1024))
+            check("bug report upload" not in log_of(G, "mirror_bridge.log") and "reportsent off" in log_of(G, "mirror_lobby.txt"),
+                  "a test report is never sent")
+            for p in procs:
+                p.kill(); p.wait()
+            procs.clear()
+
+        if want("13b"):
+            # upgrade 2026-12-23 (faster joins): a join's world files went as deflated base64 text, which hides the
+            # bytes' repeats from deflate (a 223 KB world was 273 KB on the wire)
+            print("16. a join's world files go as their raw bytes to a bridge that takes them, as text to one that doesn't")
+            import base64
+            import struct
+            rnd = random.Random(7)
+            props = [b"StructProperty", b"FloatProperty", b"IntProperty", b"NameProperty", b"ArrayProperty", b"BoolProperty"]
+            names = [b"Loc", b"Rot", b"Health", b"ItemID", b"Durability", b"Quantity", b"Container", b"Slot"]
+            parts = [b"GVAS\x02\x00\x00\x00"]
+            while sum(len(p) for p in parts) < 220 * 1024:
+                n, pr = rnd.choice(names), rnd.choice(props)
+                parts.append(struct.pack("<I", len(n) + 1) + n + b"\x00" + struct.pack("<I", len(pr) + 1) + pr + b"\x00"
+                             + struct.pack("<ffi", rnd.uniform(-200000, 200000), rnd.uniform(-5000, 5000), rnd.randrange(0, 4000)))
+            raw = b"".join(parts)
+            body = "1792119879:%d:%s" % (len(raw), base64.b64encode(raw).decode())
+            odd = "1792119879:5:" + base64.b64encode(b"hello").decode() + "\nmore"   # (not a world file's form)
+
+            def pair(H, G, genv):
+                procs.append(start("auto", H))
+                procs.append(start("auto", G, env=genv))
+                check(wait_for(lambda: "role idle" in log_of(G, "mirror_lobby.txt") and "role idle" in log_of(H, "mirror_lobby.txt"), 10),
+                      "(setup) both bridges are up")
+                lua_write(os.path.join(G, "mirror_bridge_cmd.txt"), "join 0")
+                put_blob(G, "hello", "guest", "guest hello")
+                put_blob(G, "req", "guest", "join 1")
+                time.sleep(1.0)
+                lua_write(os.path.join(H, "mirror_bridge_cmd.txt"), "host")
+                put_blob(H, "hello", "host", "host hello")
+                check(wait_for(lambda: "request 1002" in log_of(H, "mirror_lobby.txt"), 15), "(setup) the guest asks to join")
+                lua_write(os.path.join(H, "mirror_bridge_cmd.txt"), "accept 1002")
+                check(wait_for(lambda: get_blob(G, "hello", "host"), 15) == "host hello", "(setup) joined")
+                time.sleep(1.5)   # (each side's hello has said what it takes)
+                put_blob(H, "file_world_Level.sav", "host", body)
+                put_blob(H, "file_world_Odd.sav", "host", odd)
+                put_blob(H, "after", "host", "sent after the files")
+
+            def sent_line(H, name):
+                return next((x for x in log_of(H, "mirror_bridge.log").splitlines() if ("sent " + name + " to") in x), "")
+
+            def compressed(line):
+                m = re.search(r"(\d+) B compressed", line)
+                return int(m.group(1)) if m else 0
+
+            H1, G1 = os.path.join(base, "raw_host"), os.path.join(base, "raw_guest")
+            os.makedirs(H1); os.makedirs(G1)
+            pair(H1, G1, None)
+            check(wait_for(lambda: get_blob(G1, "file_world_Level.sav", "host"), 20) == body,
+                  "a %d KB world file arrives as the very same text" % (len(raw) // 1024))
+            check(wait_for(lambda: get_blob(G1, "after", "host"), 10) == "sent after the files", "...in order with the blobs after it")
+            check(wait_for(lambda: get_blob(G1, "file_world_Odd.sav", "host"), 10) == odd, "one not in a world file's form arrives as text, the same")
+            rl = sent_line(H1, "file_world_Level.sav")
+            check(", raw," in rl and ", raw," not in sent_line(H1, "file_world_Odd.sav"), "the world file went raw, the odd one as text (%s)" % rl)
+            for p in procs:
+                p.kill(); p.wait()
+            procs.clear()
+
+            H2, G2 = os.path.join(base, "old_host"), os.path.join(base, "old_guest")
+            os.makedirs(H2); os.makedirs(G2)
+            pair(H2, G2, dict(os.environ, SURROUNSYNC_TEST_NO_RAW="1"))
+            check(wait_for(lambda: get_blob(G2, "file_world_Level.sav", "host"), 20) == body,
+                  "to a bridge that doesn't take raw files (an older one): the same text, sent as text")
+            tl = sent_line(H2, "file_world_Level.sav")
+            check(tl != "" and ", raw," not in tl, "...not raw (%s)" % tl)
+            r, t = compressed(rl), compressed(tl)
+            check(0 < r < t * 0.85, "raw: %d KB on the wire instead of %d KB" % (r // 1024, t // 1024))
+            check("unknown type 'D'" not in log_of(G2, "mirror_bridge.log"), "...and it never got a 'D' it can't read")
+            for p in procs:
+                p.kill(); p.wait()
+            procs.clear()
     # (not here: a join request reaching a player who is in another's game - TellBusy, DBG-20261111-001 - because the
     # test net only lets guests dial the host)
     finally:

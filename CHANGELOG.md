@@ -2,6 +2,53 @@
 
 Both players need the same version. The game checks this when you connect and tells you if they differ.
 
+## 1.2.0 (2026-12-23)
+
+**SurrounSync 1.2.0 is here, and it's the biggest update in a while.** You can finally patch up your friends in the middle of a fight, the mod is ready for SurrounDead's 0.8.0c patch, games run smoother when a lot is going on, and your co-op character is better protected than ever. Everyone you play with needs 1.2.0 too: it doesn't play with 1.1.3.
+
+**Patch up your teammates**
+- Look at a hurt teammate and hold H. A radial menu opens with every medical item you carry that would actually help them, each with its picture and how many you have.
+- Point at an item and the middle of the menu tells you what it will do for them right now and how long it takes. Point at nothing and it shows their health with icons for what they're dealing with: bleeding, heavy bleeding, a broken bone, infection or radiation.
+- Let go of H on an item to use it, or in the middle to cancel. In a hurry? Just tap H and the best item for the job gets used. A pointer shows where you're aiming, with the mouse or a controller's right stick.
+- The item comes out of your inventory and works on them the way it would if they had used it themselves, with your First Aid skill on top. If they can't take it, you get it back.
+- A teammate who's down gets back on their feet with it.
+- Name tags are cleaner too: just the name and a slim health bar.
+
+**Ready for SurrounDead 0.8.0c**
+- Made for SurrounDead 0.8.0c (Steam build 27632406) on the normal branch. If you're on a Steam beta branch, switch back to the normal one first.
+- Zombies now come in different sizes, and everyone sees each zombie at the same size.
+- The game now leaves crossbow bolts in the zombie they hit. A bolt a guest puts in a zombie lands in that zombie's body on the host's game too, so it can be looted back.
+- Garage doors, both kinds, and the bunker garage doors now open and close for everyone, even when one side has no power.
+- The new radiation warnings only come from your own character, not from your friends' copies of theirs.
+
+**Smoother games**
+- Searches and container refills from the other player used to land all at once, and a big world refill could freeze a game for over a second. They're now handled a few at a time, spread across frames, and refills go out at a steady pace.
+- Joining sends less data: world files now travel as raw bytes, around a quarter smaller than before.
+- Hosting several friends is lighter: laser sights are worked out once per game instead of once for every guest.
+
+**Your character, better protected**
+- The character you play in a friend's world or a Realm is now copied to your Backups every 5 minutes and every time you leave. Restoring one of those copies puts you back home at your own bed.
+- A guest who leaves through the pause menu keeps their co-op character.
+- A host whose save name has a letter outside plain English, like an accented a, can now be joined.
+- A guest who joined while a mod item like the Double Drum Magazine was still loading could crash right after the world loaded. We traced it to the game letting go of the item too early, so mod items are now held in memory the moment they're found.
+
+**Antivirus**
+- Some antivirus programs, Windows Defender among them, flagged 1.1.3's connector (SurrounSyncBridge.exe) as a trojan. It was a false alarm, but the connector did a handful of things that real malware also does, so we went through it and took every one of them out.
+- Bug reports no longer go straight from your PC to Discord. They're uploaded to the SurrounSync server, which passes them on.
+- Push to talk now reads the V key through the game itself instead of watching the keyboard.
+- No more memory dumps of a frozen game, no more hidden command windows, and the update button now opens the release page instead of downloading anything.
+- The connector now carries its proper file details: name, maker and version.
+- A Windows Defender scan of every file in this release came back clean before it went out.
+
+**Better bug reports**
+- A bug report now includes what your friends' games logged while they were connected to you, so both sides of a problem arrive together. Only the part of their log from your session is sent, nothing from their other games.
+- If your game freezes because Windows or an antivirus is busy scanning SurrounSync's files, the bug report now says so and tells you how to exclude the folder.
+
+**Playing with someone still on 1.1.3**
+- 1.1.3 and 1.2.0 can't play together, so make sure everyone updates. The game tells you when versions differ.
+
+Thanks to everyone who sent in reports and logs. A lot of this update came straight from them. See you out there.
+
 ## 1.1.3 (2026-11-22)
 
 Crash fix for 1.1.2. Everyone you play with needs 1.1.3 too.
