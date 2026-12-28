@@ -2,6 +2,19 @@
 
 Both players need the same version. The game checks this when you connect and tells you if they differ.
 
+## 1.2.1 (2026-12-27)
+
+**SurrounSync 1.2.1 gets you back in after today's SurrounDead hotfix, and goes after the items that kept disappearing in storages.** It plays with 1.2.0, so you and your friends can update one at a time.
+
+**Ready for the SurrounDead hotfix**
+- Made for SurrounDead Steam build 27708476 (the hotfix from December 27) on the normal branch. After the hotfix the launcher said 1.2.0 was for the wrong game version, because 1.2.0 was made for the build before it.
+- If you're on a Steam beta branch, switch back to the normal one first.
+
+**Items in storages**
+- A guest who dragged an item straight from one storage into another could lose it: the host took it out of the first storage, never heard that it went into the second, and then removed it from the guest's second storage too. That move now reaches the host, and so does moving the same item on again within a second.
+- Stacking more onto an item you just moved between storages reaches the host too.
+- Loading rounds into a magazine that sits in a storage is now sent to the other player. Before, the magazine went back to how it was and the rounds were gone. Rounds taken from a storage into a magazine in your bag no longer come back in the storage either.
+
 ## 1.2.0 (2026-12-23)
 
 **SurrounSync 1.2.0 is here, and it's the biggest update in a while.** You can finally patch up your friends in the middle of a fight, the mod is ready for SurrounDead's 0.8.0c patch, games run smoother when a lot is going on, and your co-op character is better protected than ever. Everyone you play with needs 1.2.0 too: it doesn't play with 1.1.3.

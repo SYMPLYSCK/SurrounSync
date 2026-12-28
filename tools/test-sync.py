@@ -4963,7 +4963,7 @@ def loot_tables_stay_small_and_a_recent_echo_survives_the_prune():
     """)
     check(H.eval("GAVE") is None, "the echo of a take emptied a second before the prune asks nothing back (%r)" % H.eval("GAVE"))
     sz = H.eval("SZ")
-    check(all((sz[k] if sz[k] is not None else 99) <= 1 for k in ("alias", "rev", "added_once", "da_of", "count_seen")),
+    check(all((sz[k] if sz[k] is not None else 99) <= 1 for k in ("alias", "rev", "added_once", "da_of", "count_seen", "put_sent", "put_into")),
           "202 items put in and taken out leave the per-item tables empty (%s)" % dict(sz))
     check((sz["emptied"] if sz["emptied"] is not None else 999) <= 202, "the emptied list is bounded (%s)" % sz["emptied"])
     G = loot_guest()
@@ -5100,6 +5100,287 @@ def a_put_into_an_item_in_a_container_lands_in_that_item():
     check(H.eval("CONTS[2]") == "TIN slot 1",
           "the ammo goes into the tin the guest put it in, its own compartment (%s, was the crate's grids)" % H.eval("CONTS[2]"))
     check(H.eval("CONTS[3]") == "top", "a tin the host doesn't have: into the crate itself, not lost (%s)" % H.eval("CONTS[3]"))
+
+
+def a_guest_move_between_two_containers_reaches_the_host():
+    """Report 2026-12-26 23:30 ("my friend is dragging items in storages and the items keep disappearing"): a drag
+    from one shared container straight into another fires the removed event on the first and the added event on the
+    second in the same frame. The item was still paired with the host's copy (its take goes out the next frame), so
+    the put into the second was dropped as "taken for the other game's item": the host removed it from the first,
+    never added it to the second, and its next list removed it from the guest's second container too."""
+    print("a_guest_move_between_two_containers_reaches_the_host")
+    G = loot_guest()
+    G.execute(r"""
+        local CL = PUMP:GetClass()
+        PUMP.BP_JigMultiplayer = COMP
+        BOX = obj({ loc = { X = 500, Y = 0, Z = 0 } })
+        BOX.K2_GetActorLocation = function() return BOX.loc end
+        BOX.GetClass = function() return CL end
+        BOX.IsA = function() return true end
+        BOX.IsActorBeingDestroyed = function() return false end
+        BCOMP = obj({ GetOwner = function() return BOX end })
+        BOX.BP_JigMultiplayer = BCOMP
+        BAG = obj({ GetOwner = function() return ME end })
+        util.instances = function() return { COMP, BCOMP }, true end
+        util.find_by_id = function(id) if id:find("@50,", 1, true) then return BOX end return PUMP end
+        CONT = { [COMP] = { { uid = "G1", da = "/Game/X.DA_Rifle", count = 1 } },
+                 [BCOMP] = { { uid = "G7", da = "/Game/X.DA_Pills", count = 1 } } }
+        local function mjc(c) return { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT[c]) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        end
+        COMP.MainJigContainers, BCOMP.MainJigContainers = mjc(COMP), mjc(BCOMP)
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return CONT[c] or {} end
+        J.subtree = function(c, uid) for _, it in ipairs(CONT[c] or {}) do if it.uid == uid then return { it } end end end
+        J.worth_sending = function() return false end
+        -- the host's lists pair G1 (in A) with the host's H1 and G7 (in B) with H7
+        PAIRS = { [COMP] = { { uid = "G1", want = { uid = "H1" } } }, [BCOMP] = { { uid = "G7", want = { uid = "H7" } } } }
+        J.apply_contents = function(c, list) return #CONT[c], 0, 0, 0, PAIRS[c] or {} end
+        function w(x) return { get = function() return x end } end
+        local LC = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        function removed(actor, uid) HOOKS[LC .. ":JigMP_OnItemRemoved"](w(actor), w(uid)) end
+        function added(actor, uid) HOOKS[LC .. ":JigMP_OnItemAdded"](w(actor), w(uid)) end
+        function find_sent(pat, from)
+            for i = from or 1, #SENT do if SENT[i]:find(pat) then return i, SENT[i] end end
+        end
+        local function esc(s) return (s:gsub("%p", "%%%0")) end
+        open(); loot.tick(0.1)
+        ID_A = SENT[#SENT]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID_A .. " 0 one" }; loot.tick(0.1)
+        HOOKS[REQ](nil, w(BCOMP)); loot.tick(0.1)
+        ID_B = SENT[#SENT]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID_B .. " 0 one" }; loot.tick(0.1)
+        -- control: a late added event for an item this game holds for the host (paired, nothing moved): no put
+        SENT = {}
+        added(BOX, "G7"); loot.tick(0.1); loot.tick(0.1)
+        ECHO = select(2, find_sent("^A " .. esc(ID_B) .. " G7 "))
+        -- the drag: out of A and into B in one frame
+        SENT = {}
+        CONT[COMP] = {}
+        CONT[BCOMP][#CONT[BCOMP] + 1] = { uid = "G1", da = "/Game/X.DA_Rifle", count = 1, cell = 2, rot = false, slot = 0 }
+        removed(PUMP, "G1"); added(BOX, "G1")
+        loot.tick(0.1); loot.tick(0.1)
+        TAKE_I, TAKE = find_sent("^" .. esc(ID_A) .. " H1 0 ")
+        PUT_I, PUT = find_sent("^A " .. esc(ID_B) .. " G1 ")
+        -- stacked onto the moved rifle in B afterwards: the count is known, the stack-up goes out
+        CONT[BCOMP][#CONT[BCOMP]].count = 3
+        HOOKS[JC .. ":SERVER_RequestStackItem"](nil, w(BAG), w(BCOMP), w("P9"), w("G1"), w(99)); loot.tick(0.1)
+        N = select(2, find_sent("^N " .. esc(ID_B) .. " G1 2 "))
+        -- put into A from the bag, then on into B within the second (sorting storages)
+        SENT = {}
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "G5", da = "/Game/X.DA_Ammo", count = 30, cell = 0, rot = false, slot = 0 }
+        added(PUMP, "G5"); loot.tick(0.1)
+        PUT5A = select(2, find_sent("^A " .. esc(ID_A) .. " G5 "))
+        CONT[COMP] = {}
+        CONT[BCOMP][#CONT[BCOMP] + 1] = { uid = "G5", da = "/Game/X.DA_Ammo", count = 30, cell = 4, rot = false, slot = 0 }
+        removed(PUMP, "G5"); added(BOX, "G5")
+        loot.tick(0.1); loot.tick(0.1)
+        TAKE5 = select(2, find_sent("^" .. esc(ID_A) .. " G5 0 "))
+        PUT5B = select(2, find_sent("^A " .. esc(ID_B) .. " G5 "))
+        -- the game's other added event for that put, a frame later: no second put
+        HOOKS[LC .. ":JigMP_OnMainContainerItemAdded"](w(BOX), w("c0"), w("G5"), w("Main"), nil); loot.tick(0.1)
+        local n5 = 0
+        for _, p in ipairs(SENT) do if p:find("^A " .. esc(ID_B) .. " G5 ") then n5 = n5 + 1 end end
+        PUTS5B = n5
+        -- 2 more rounds stacked onto the moved 30: N 2 (its count came along)
+        CONT[BCOMP][#CONT[BCOMP]].count = 32
+        HOOKS[JC .. ":SERVER_RequestStackItem"](nil, w(BAG), w(BCOMP), w("P10"), w("G5"), w(99)); loot.tick(0.1)
+        N5 = select(2, find_sent("^N " .. esc(ID_B) .. " G5 "))
+        -- one put from the bag fires both added events in one frame: sent once
+        SENT = {}
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "G8", da = "/Game/X.DA_Pills", count = 2, cell = 1, rot = false, slot = 0 }
+        added(PUMP, "G8"); HOOKS[LC .. ":JigMP_OnMainContainerItemAdded"](w(PUMP), w("c0"), w("G8"), w("Main"), nil)
+        loot.tick(0.1); loot.tick(0.1)
+        local n8 = 0
+        for _, p in ipairs(SENT) do if p:find("^A " .. esc(ID_A) .. " G8 ") then n8 = n8 + 1 end end
+        PUTS8 = n8
+    """.replace("JC ..", '"/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C" ..'))
+    check(G.eval("ID_A") is not None and G.eval("ID_B") is not None and G.eval("ID_A") != G.eval("ID_B"),
+          "two containers opened (%r, %r)" % (G.eval("ID_A"), G.eval("ID_B")))
+    check(G.eval("ECHO") is None, "a late added event for an item held for the host sends nothing (%r)" % G.eval("ECHO"))
+    check(G.eval("TAKE") is not None, "the take out of the first container goes to the host by its uid (%r)" % G.eval("TAKE"))
+    check(G.eval("PUT") is not None, "the put into the second container goes to the host (%r)" % G.eval("PUT"))
+    check(G.eval("PUT") is None or G.eval("TAKE") is None or G.eval("TAKE_I") < G.eval("PUT_I"),
+          "the take goes before the put, so the host frees the item first (take %r, put %r)" % (G.eval("TAKE_I"), G.eval("PUT_I")))
+    check(G.eval("N") is not None, "a stack-up onto the moved item is sent (%r)" % G.eval("N"))
+    check(G.eval("PUT5A") is not None, "a put from the bag is sent (%r)" % G.eval("PUT5A"))
+    check(G.eval("TAKE5") is not None and G.eval("PUT5B") is not None,
+          "moved on into another container within the second: take %r, put %r" % (G.eval("TAKE5"), G.eval("PUT5B")))
+    check(G.eval("PUTS5B") == 1, "the other added event of that move a frame later sends no second put (%s)" % G.eval("PUTS5B"))
+    check((G.eval("N5") or "").startswith("N ") and " G5 2 " in (G.eval("N5") or ""),
+          "stacked onto the moved 30 rounds: N 2 (%r)" % G.eval("N5"))
+    check(G.eval("PUTS8") == 1, "both added events of one put in one frame send it once (%s)" % G.eval("PUTS8"))
+    # host: the rifle was the guest's own put into A (so "G1 already added" there); the take out of A by the host's
+    # uid, then the put into B, must leave it in B
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        local CL = PUMP:GetClass()
+        PUMP.BP_JigMultiplayer = COMP
+        BOX = obj({ loc = { X = 500, Y = 0, Z = 0 } })
+        BOX.K2_GetActorLocation = function() return BOX.loc end
+        BOX.GetClass = function() return CL end
+        BOX.IsA = function() return true end
+        BOX.IsActorBeingDestroyed = function() return false end
+        BCOMP = obj({ GetOwner = function() return BOX end })
+        BOX.BP_JigMultiplayer = BCOMP
+        util.find_by_id = function(id) if id:find("@50,", 1, true) then return BOX end return PUMP end
+        HC, ADDS = { [COMP] = {}, [BCOMP] = {} }, 0
+        local function mjc(c) return { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(HC[c]) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        end
+        COMP.MainJigContainers, BCOMP.MainJigContainers = mjc(COMP), mjc(BCOMP)
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return HC[c] or {} end
+        J.add_item = function(c, da, n) ADDS = ADDS + 1; local u = "H" .. ADDS; HC[c][#HC[c] + 1] = { uid = u, da = da, count = n }; return u end
+        J.take = function(c, uid) for i, it in ipairs(HC[c]) do if it.uid == uid then table.remove(HC[c], i); break end end; return true end
+        J.fill = function() return 0, 0 end
+        A, B = "Container_FuelLoot_GasPump_C@10,0,0", "Container_FuelLoot_GasPump_C@50,0,0"
+        INBOX.loot = { "A " .. A .. " G1 /Game/X.DA_Rifle 1 0 0 1 -1:0:-1" }; loot.tick(0.1)
+        IN_A = #HC[COMP]
+        INBOX.loot = { A .. " H1 0 2 /Game/X.DA_Rifle 1", "A " .. B .. " G1 /Game/X.DA_Rifle 1 0 0 1 2:0:0" }; loot.tick(0.1)
+        LEFT_A, IN_B = #HC[COMP], #HC[BCOMP]
+        GAVE = nil
+        for _, p in ipairs(SENT) do if p:sub(1, 2) == "L " or p:sub(1, 2) == "R " then GAVE = p end end
+    """)
+    check(H.eval("IN_A") == 1, "host: the guest's put into A is added (%s)" % H.eval("IN_A"))
+    check(H.eval("LEFT_A") == 0 and H.eval("IN_B") == 1,
+          "host: taken out of A and put into B, the rifle is in B (A %s, B %s)" % (H.eval("LEFT_A"), H.eval("IN_B")))
+    check(H.eval("GAVE") is None, "host: nothing is handed back or refused (%r)" % H.eval("GAVE"))
+
+
+def rounds_dropped_onto_a_magazine_in_a_container_reach_the_host():
+    """Rounds dropped onto a magazine go through the game's capacity handler (ServerFunc_HandleMoveToCapacityContainer):
+    it tops up the stack in the magazine or makes one there and lowers or removes the dropped stack, with no
+    removed/added event. Filled in a shared container from the bag, the host never heard and its next list put the
+    magazine back as it was - the rounds were gone."""
+    print("rounds_dropped_onto_a_magazine_in_a_container_reach_the_host")
+    G = loot_guest()
+    G.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        BAG = obj({ GetOwner = function() return ME end })
+        CONT = {
+            [COMP] = { { uid = "M1", da = "/Game/X.DA_Mag", count = 1, mother = "0_0_0_0" },
+                       { uid = "R1", da = "/Game/X.DA_Ammo", count = 10, mother = "9_9_9_9", parent = 1, holder = "M1" },
+                       { uid = "M2", da = "/Game/X.DA_Mag", count = 1, mother = "0_0_0_0" },
+                       { uid = "A5", da = "/Game/X.DA_Ammo", count = 12, mother = "0_0_0_0" } },
+            [BAG] = { { uid = "B1", da = "/Game/X.DA_Ammo", count = 5 }, { uid = "B2", da = "/Game/X.DA_Ammo", count = 40 },
+                      { uid = "M3", da = "/Game/X.DA_Mag", count = 1 } } }
+        local function mjc(c) return { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT[c]) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        end
+        COMP.MainJigContainers, BAG.MainJigContainers = mjc(COMP), mjc(BAG)
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return CONT[c] or {} end
+        J.subtree = function(c, uid) for _, it in ipairs(CONT[c] or {}) do if it.uid == uid then return { it } end end end
+        J.worth_sending = function() return false end
+        J.apply_contents = function(c, list) return #CONT[c], 0, 0, 0,
+            { { uid = "M1", want = { uid = "HM1" } }, { uid = "R1", want = { uid = "HR1" } }, { uid = "M2", want = { uid = "HM2" } },
+              { uid = "A5", want = { uid = "HA5" } } } end
+        function w(x) return { get = function() return x end } end
+        local JC = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C"
+        function fill(from, to, uid, into) HOOKS[JC .. ":ServerFunc_HandleMoveToCapacityContainer"](w(to), w(from), w(to), w(uid), w(into), w(0)) end
+        local function esc(s) return (s:gsub("%p", "%%%0")) end
+        function find_sent(pat) for i = 1, #SENT do if SENT[i]:find(pat) then return SENT[i] end end end
+        function drop(c, uid) for i, it in ipairs(CONT[c]) do if it.uid == uid then table.remove(CONT[c], i); return end end end
+        function get(c, uid) for _, it in ipairs(CONT[c]) do if it.uid == uid then return it end end end
+        open(); loot.tick(0.1)
+        ID = SENT[#SENT]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID .. " 0 one" }; loot.tick(0.1)
+        local E = esc(ID)
+        -- control: a move whose item landed in the other inventory (the normal path, its own events) - nothing here
+        SENT = {}
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "B9", da = "/Game/X.DA_Pills", count = 1, mother = "0_0_0_0" }
+        fill(BAG, COMP, "B9", "0_0_0_0"); loot.tick(0.1); loot.tick(0.1)
+        NORMAL = #SENT
+        drop(COMP, "B9")
+        -- control: a move within the crate runs the handler with the crate's own grid as the target; a loose item
+        -- this game holds no count for is not a new stack
+        SENT = {}
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "U1", da = "/Game/X.DA_Pills", count = 2, mother = "0_0_0_0" }
+        fill(COMP, COMP, "M1", "0_0_0_0"); loot.tick(0.1); loot.tick(0.1)
+        INSIDE = #SENT
+        drop(COMP, "U1")
+        -- control: the magazine was full, nothing moved
+        SENT = {}
+        fill(BAG, COMP, "B1", "9_9_9_9"); loot.tick(0.1)
+        REFUSED = #SENT
+        -- 5 rounds from the bag onto the magazine's 10 in the crate: 15, the bag's stack gone
+        SENT = {}
+        drop(BAG, "B1"); get(COMP, "R1").count = 15
+        fill(BAG, COMP, "B1", "9_9_9_9"); loot.tick(0.1)
+        TOPUP = find_sent("^N " .. E .. " HR1 5 ")
+        TOPUP_N = #SENT
+        -- 40 rounds onto the empty second magazine (room 30): a new stack of 30 in it, 10 stay in the bag
+        SENT = {}
+        get(BAG, "B2").count = 10
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "R2", da = "/Game/X.DA_Ammo", count = 30, mother = "8_8_8_8", parent = 3, holder = "M2" }
+        fill(BAG, COMP, "B2", "8_8_8_8"); loot.tick(0.1)
+        NEW = find_sent("^A " .. E .. " R2 /Game/X%.DA_Ammo 30 ")
+        -- the crate's 12 loose rounds onto the magazine in the bag: the take goes to the host
+        SENT = {}
+        drop(COMP, "A5")
+        CONT[BAG][#CONT[BAG] + 1] = { uid = "R3", da = "/Game/X.DA_Ammo", count = 12, mother = "7_7_7_7", parent = 3, holder = "M3" }
+        fill(COMP, BAG, "A5", "7_7_7_7"); loot.tick(0.1)
+        TAKE = find_sent("^" .. E .. " HA5 0 ")
+        TAKE_N = #SENT
+        -- the player's own inventory and a zombie body are nobody's shared container: no take or stack-up for them
+        ME.BP_JigMultiplayer, ME.loc = BAG, { X = 120, Y = 0, Z = 0 }
+        ME.K2_GetActorLocation = function() return ME.loc end
+        local PCL = cls("BP_PlayerCharacter_C")
+        ME.GetClass, ME.IsA = function() return PCL end, function() return false end
+        ZB = obj({ loc = { X = 300, Y = 0, Z = 0 } })
+        local ZCL = cls("BP_MasterZombie_C")
+        ZB.K2_GetActorLocation, ZB.GetClass = function() return ZB.loc end, function() return ZCL end
+        ZB.IsA, ZB.IsActorBeingDestroyed = function() return false end, function() return false end
+        ZC = obj({ GetOwner = function() return ZB end })
+        ZB.BP_JigMultiplayer, CONT[ZC], ZC.MainJigContainers = ZC, {}, mjc(ZC)
+        SENT = {}
+        get(BAG, "B2").count = 4
+        get(COMP, "R1").count = 21
+        fill(BAG, COMP, "B2", "9_9_9_9"); loot.tick(0.1)
+        BAG_N = #SENT
+        SENT = {}
+        get(COMP, "R1").count = 29
+        fill(ZC, COMP, "Z1", "9_9_9_9"); loot.tick(0.1)
+        BODY = find_sent("^N " .. E .. " HR1 8 ")
+        BODY_N = #SENT
+        -- 8 rounds this game put into the crate, then onto the magazine in the bag: the take, no stack-up for the bag
+        CONT[COMP][#CONT[COMP] + 1] = { uid = "U7", da = "/Game/X.DA_Ammo", count = 8, mother = "0_0_0_0" }
+        HOOKS["/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C:JigMP_OnItemAdded"](w(PUMP), w("U7"))
+        loot.tick(0.1); loot.tick(0.1)
+        SENT = {}
+        drop(COMP, "U7"); get(BAG, "R3").count = 20
+        fill(COMP, BAG, "U7", "7_7_7_7"); loot.tick(0.1)
+        INTO_BAG = find_sent("^" .. E .. " U7 0 ")
+        INTO_BAG_N = #SENT
+    """)
+    check(G.eval("ID") is not None, "container opened (%r)" % G.eval("ID"))
+    check(G.eval("NORMAL") == 0, "a move that landed in the other inventory sends nothing extra (%s)" % G.eval("NORMAL"))
+    check(G.eval("INSIDE") == 0, "a move within the crate sends nothing for its loose items (%s)" % G.eval("INSIDE"))
+    check(G.eval("REFUSED") == 0, "a drop onto a full magazine sends nothing (%s)" % G.eval("REFUSED"))
+    check(G.eval("TOPUP") is not None and G.eval("TOPUP_N") == 1,
+          "rounds from the bag onto a magazine in the crate: N 5 on the host's stack, once (%r, %s)" % (G.eval("TOPUP"), G.eval("TOPUP_N")))
+    check(G.eval("NEW") is not None and ":HM2" in (G.eval("NEW") or ""),
+          "an empty magazine filled: the new stack goes as a put into the host's magazine (%r)" % G.eval("NEW"))
+    check(G.eval("TAKE") is not None and G.eval("TAKE_N") == 1,
+          "the crate's rounds onto a magazine in the bag: a take, once (%r, %s)" % (G.eval("TAKE"), G.eval("TAKE_N")))
+    check(G.eval("BAG_N") == 1, "a partial top-up from the bag sends the N only, no take for the bag (%s)" % G.eval("BAG_N"))
+    check(G.eval("BODY") is not None and G.eval("BODY_N") == 1,
+          "rounds from a zombie body onto the crate's magazine: N 8, no loot take for the body (%r, %s)" % (G.eval("BODY"), G.eval("BODY_N")))
+    check(G.eval("INTO_BAG") is not None and G.eval("INTO_BAG_N") == 1,
+          "the crate's rounds onto a magazine in the bag: the take only, nothing for the bag (%r, %s)" % (G.eval("INTO_BAG"), G.eval("INTO_BAG_N")))
 
 
 def container_class_checks_are_cached():
@@ -15385,7 +15666,9 @@ for t in (fast_fire_asks_little_per_shot, own_lasers_run_once_a_frame_and_check_
           a_turret_switched_off_is_off_for_everyone, a_tow_hitch_is_made_on_every_game, start_with_gps_gives_one_on_entry_and_after_death,a_teleport_landing_lets_off_the_first_hits, load_split_waits_after_a_respawn_and_for_a_teleport, load_split_switches_only_when_both_agree, load_split_hands_the_ai_to_the_guest, a_looping_reload_stops_on_the_other_game,
           loot_first_open_never_undoes_a_take_the_host_has_not_acked, loot_first_open_takes_over_an_older_list_without_takes,
           twin_compartments_are_merged_into_one, the_body_limit_removes_the_oldest_bodies_on_both_screens,
-          a_put_into_an_item_in_a_container_lands_in_that_item, a_moved_build_is_sent_as_a_move_not_a_new_piece, a_build_removed_long_after_the_other_games_removal_is_told,
+          a_put_into_an_item_in_a_container_lands_in_that_item, a_guest_move_between_two_containers_reaches_the_host,
+          rounds_dropped_onto_a_magazine_in_a_container_reach_the_host,
+          a_moved_build_is_sent_as_a_move_not_a_new_piece, a_build_removed_long_after_the_other_games_removal_is_told,
           ue4ss_out_parameter_tables_are_let_go):
     # (test-sync.py <part of a name> ...: only those)
     if len(sys.argv) > 1 and not any(a in t.__name__ for a in sys.argv[1:]):

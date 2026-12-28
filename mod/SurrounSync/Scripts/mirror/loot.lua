@@ -42,6 +42,7 @@ local added_once = {}
 -- the host's list was taken over, was acked but never removed - the next list brought the item back)
 local da_of = {}
 local put_sent = {}
+local put_into = {}   -- uid -> the container its last put-in went to (put_sent's repeat check is per container)
 local add_q, moved, move_q = {}, {}, {}
 local JIG_COMP = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C"
 local GENERATE = JIG_COMP .. ":InitializeJigComponent"
@@ -225,7 +226,7 @@ end
 
 local function forget(mine, theirs)
     if theirs then alias[theirs], added_once[theirs] = nil, nil end
-    if mine then rev[mine], added_once[mine], put_sent[mine], da_of[mine] = nil, nil, nil, nil end
+    if mine then rev[mine], added_once[mine], put_sent[mine], put_into[mine], da_of[mine] = nil, nil, nil, nil, nil end
 end
 
 local last_removed = { key = nil, at = -100 }
@@ -352,6 +353,54 @@ local function on_split(FromComp, ToComp, ItemUID)
     pcall(function() s.from, s.to = FromComp:get(), ToComp:get() end)
     pcall(function() s.dropped = uid_str(ItemUID:get()) end)
     if s.dropped then stacks[#stacks + 1] = s end
+end
+-- Rounds dropped onto a magazine (an item whose asset has a ContainerCapacity) go through the game's capacity
+-- handler: it tops up the stack inside, or makes one there when the drop is more than the room, and lowers or
+-- removes the dropped stack - no removed/added event (decompiled ServerFunc_HandleMoveToCapacityContainer:
+-- RemoveGetInfo and count writes). A magazine in a shared container filled from the bag lost the rounds: the host
+-- never heard and its next list put the magazine back as it was. The handler runs for every move between two
+-- inventories: looked at the next frame, and only when the dropped item didn't land in the other one (then the
+-- move's own events tell it).
+local fills = {}
+local function on_fill(FromComp, ToComp, ItemUID, ToContainerUID)
+    if applying or not shared() then return end
+    local f = {}
+    pcall(function() f.from, f.to = FromComp:get(), ToComp:get() end)
+    pcall(function() f.uid, f.into = uid_str(ItemUID:get()), uid_str(ToContainerUID:get()) end)
+    if f.uid and f.into then fills[#fills + 1] = f end
+end
+local function flush_fills()
+    if not fills[1] then return end
+    local list = fills
+    fills = {}
+    local function theirs(o) return util.valid(o) and loot.is_shared(o) and not util.same(o, game.player()) end
+    for _, f in ipairs(list) do
+        if util.valid(f.to) and (util.same(f.from, f.to) or count_of(f.to, f.uid) == 0) then
+            local from_owner, to_owner
+            if util.valid(f.from) then pcall(function() from_owner = f.from:GetOwner() end) end
+            pcall(function() to_owner = f.to:GetOwner() end)
+            if theirs(from_owner) then
+                local was, left = count_seen[f.uid], count_of(f.from, f.uid)
+                if (was and left < was) or (not was and left == 0) then removed(from_owner, f.uid) end
+            end
+            local ok, id = pcall(id_of, to_owner)
+            if theirs(to_owner) and ok then
+                -- (only a stack inside an item: a move within one container runs the handler too, its target the
+                -- container's own grid, where an item this game holds no count for isn't a new one)
+                for _, it in ipairs(jig.contents_of(f.to)) do
+                    if it.parent and it.mother == f.into and it.uid ~= f.uid then
+                        if count_seen[it.uid] then
+                            stack_up(to_owner, it.uid, it.count)
+                        elseif not rev[it.uid] and synced[id] then
+                            -- made inside by the handler (an empty magazine, more rounds than its room): a put-in
+                            add_q[#add_q + 1] = { uid = it.uid, id = id, comp = f.to, da = it.da, count = it.count,
+                                                  dur = { X = it.dx, Y = it.dy } }
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function find(id)
@@ -561,8 +610,11 @@ local function on_added(self, ItemUID, ItemInfo)
     local comp = comp_of(actor)
     if not comp then if uid then loot._skipped(uid, "its container had no inventory component") end; return end
     if not uid then return end
-    if rev[uid] then loot._skipped(uid, "taken for the other game's item " .. tostring(rev[uid])); return end
-    if now - (put_sent[uid] or -10) < 1.0 then return end
+    local ok, id = pcall(id_of, actor)
+    if not ok then loot._skipped(uid, "its container has no id: " .. tostring(id)); return end
+    -- (one add fires two added events on the same container; the same item put into another container within the
+    -- second is the player moving it on - dropped as a repeat, it was in neither game's copy once the host's list came)
+    if now - (put_sent[uid] or -10) < 1.0 and put_into[uid] == id then return end
     if ItemInfo then
         pcall(function()
             local info = ItemInfo:get()[INFO]
@@ -578,9 +630,7 @@ local function on_added(self, ItemUID, ItemInfo)
     end
     if not da then loot._skipped(uid, "no item data in the add event"); return end
     da_of[uid], count_seen[uid] = da, tonumber(count) or 1
-    put_sent[uid] = now
-    local ok, id = pcall(id_of, actor)
-    if not ok then loot._skipped(uid, "its container has no id: " .. tostring(id)); return end
+    put_sent[uid], put_into[uid] = now, id
     -- Sent next frame: moving an item inside the container fires this "added" event too - the move hook
     -- (on_moved, same frame) cancels it, so a rearrange never adds a copy on the other side.
     add_q[#add_q + 1] = { uid = uid, id = id, comp = comp, da = da, count = count, dur = dur }
@@ -592,7 +642,16 @@ local function flush_adds()
     for _, e in ipairs(q) do
         if moved[e.uid] then
             loot._skipped(e.uid, "taken for a move inside the container")
-            put_sent[e.uid] = nil
+            put_sent[e.uid], put_into[e.uid] = nil, nil
+        elseif rev[e.uid] then
+            -- still paired with the other game's item: an add this game made for the other game (its event came
+            -- late) - nothing to tell. Looked at here, not in the event: dragged here straight out of another shared
+            -- container, the item is still paired in that frame and its take (flush_eaten, before this) lets the
+            -- pairing go - then it's a put. Dropped in the event, the host took it out of the first container, never
+            -- got it in the second, and its next list removed it here too (report 2026-12-26: "my friend is dragging
+            -- items in storages and the items keep disappearing")
+            loot._skipped(e.uid, "taken for the other game's item " .. tostring(rev[e.uid]))
+            put_sent[e.uid], put_into[e.uid] = nil, nil
         elseif util.valid(e.comp) then
             local id, uid, da, count, dur = e.id, e.uid, e.da, e.count, e.dur
             local inside = jig.subtree(e.comp, uid)
@@ -607,6 +666,10 @@ local function flush_adds()
                 .. (jig.worth_sending(inside) and (" " .. jig.encode(inside)) or ""))
             mark_dirty(id, e.comp)
             stats.put = stats.put + 1
+            -- (a take out of another container in this frame forgot what the event noted: a stack-up onto it later
+            -- needs its count)
+            da_of[uid], count_seen[uid] = da, tonumber(count) or 1
+            put_sent[uid], put_into[uid] = put_sent[uid] or now, id
             log.info(string.format("loot: put %s x%d into %s - telling the other game", da:match("[^%.]+$") or da, count or 1, id))
         end
     end
@@ -1255,6 +1318,9 @@ end
 local split_fn = function(self, FromComp, ToComp, ItemUID)
     util.safe(on_split, "loot.split", FromComp, ToComp, ItemUID)
 end
+local fill_fn = function(self, FromComp, ToComp, ItemUID, ToContainerUID)
+    util.safe(on_fill, "loot.fill", FromComp, ToComp, ItemUID, ToContainerUID)
+end
 
 -- Once per world, a few seconds in: weapons made without their stats by older versions get them.
 local repair_in = 8.0
@@ -1406,6 +1472,7 @@ function loot.tick(dt)
         util.ensure_hook(JIG_COMP .. ":HandleSameContainerMoveToIndex", move_fn)
         util.ensure_hook(JIG_COMP .. ":SERVER_RequestStackItem", stack_fn)
         util.ensure_hook(JIG_COMP .. ":SERVER_RequestSplitItem", split_fn)
+        util.ensure_hook(JIG_COMP .. ":ServerFunc_HandleMoveToCapacityContainer", fill_fn)
         util.ensure_hook(JIG_COMP .. ":JigTryAddItemSomewhere", made_fn)
         uiremove.ensure_hook()
         util.ensure_hook(JIG_COMP .. ":HandleLocalRequestConsumeItem", consume_req_fn)
@@ -1417,7 +1484,7 @@ function loot.tick(dt)
             util.ensure_hook(c .. ":JigMP_OnMainContainerItemAdded", main_added_fn)
         end
         if not shared() then
-            alias, rev, added_once, put_sent, add_q, moved, move_q = {}, {}, {}, {}, {}, {}, {}
+            alias, rev, added_once, put_sent, put_into, add_q, moved, move_q = {}, {}, {}, {}, {}, {}, {}, {}
             pushed, push_q, host_list, opened, asked, synced, apply_q = {}, {}, {}, {}, {}, {}, {}
             pending, held, ack, main_by_class, first_seen = {}, {}, {}, {}, {}
             host_ack, recheck, reopened, list_at, asked_at, da_of = {}, {}, {}, {}, {}, {}
@@ -1427,6 +1494,7 @@ function loot.tick(dt)
     if round_at < 0 and not round_q and shared() then round_due = true end
     if round_due or round_q then util.safe(main_round_tick, "loot.main_classes") end
     util.safe(flush_stacks, "loot.stacks")
+    util.safe(flush_fills, "loot.fills")
     util.safe(flush_eaten, "loot.consumed")
     util.safe(flush_moves, "loot.moves")
     util.safe(flush_made, "loot.made")
@@ -1522,7 +1590,7 @@ end
 function loot._sizes()
     local out = {}
     for name, t in pairs({ alias = alias, rev = rev, added_once = added_once, da_of = da_of, count_seen = count_seen,
-                           put_sent = put_sent, sent_takes = sent_takes, emptied = emptied, later = later }) do
+                           put_sent = put_sent, put_into = put_into, sent_takes = sent_takes, emptied = emptied, later = later }) do
         local n = 0
         for _ in pairs(t) do n = n + 1 end
         out[name] = n

@@ -1,7 +1,5 @@
-1.2.0
-Patch up your teammates: hold H on a friend for a radial menu of your medical items
-Ready for SurrounDead 0.8.0c: zombie sizes, crossbow bolts and garage doors in sync
-Smoother games: container refills spread out, joins send about a quarter less data
-Your co-op character is copied to your Backups every 5 minutes and on every leave
-The connector no longer does the things that made antivirus flag 1.1.3
-Everyone you play with needs 1.2.0 too
+1.2.1
+Made for today's SurrounDead hotfix (Steam build 27708476)
+Items dragged from one storage straight into another now reach the host
+Rounds loaded into a magazine inside a storage are sent to the other player
+Plays with 1.2.0, so you and your friends can update one at a time

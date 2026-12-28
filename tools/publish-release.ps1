@@ -1,7 +1,8 @@
 # Publishes a release on GitHub: the SurrounDead Mod Launcher (Fabinext's newest), the mod zip and version.json.
 # Players install with the launcher, which reads version.json from our latest release.
 #   .\tools\publish-release.ps1 [-NoBuild] [-Draft]
-param([switch]$NoBuild, [switch]$Draft)
+#   .\tools\publish-release.ps1 -NotesOnly      the published release's notes again, from CHANGELOG.md (nothing else)
+param([switch]$NoBuild, [switch]$Draft, [switch]$NotesOnly)
 $ErrorActionPreference = 'Stop'
 $Repo = Split-Path $PSScriptRoot -Parent
 $Slug = 'SYMPLYSCK/SurrounSync'
@@ -19,9 +20,16 @@ $log = [IO.File]::ReadAllText((Join-Path $Repo 'CHANGELOG.md'), $Utf8)
 $m = [regex]::Match(($log -replace "`r`n", "`n"), "(?ms)^## \[?$([regex]::Escape($Version))\]?[^\n]*\n(.*?)(?=^## |\z)")
 if (-not $m.Success) { throw "CHANGELOG.md has no section '## $Version'" }
 $notes = Join-Path $env:TEMP "surrounsync-notes-$Version.md"
-$body = $m.Groups[1].Value.Trim() + "`n`n**How to install:** download SurrounDeadModLauncher.exe below and run it, pick SurrounSync and click Install. It keeps SurrounSync updated too. The launcher is made by Fabinext: https://github.com/Fabinext/SurrounDead-ModLauncher"
+# the launcher's download first (user 2026-12-23), the notes after it
+$body = "**Download: [SurrounDeadModLauncher.exe](https://github.com/$Slug/releases/download/$Tag/SurrounDeadModLauncher.exe)** - run it, pick SurrounSync and click Install. It keeps SurrounSync updated too. The launcher is made by Fabinext: https://github.com/Fabinext/SurrounDead-ModLauncher`n`n" + $m.Groups[1].Value.Trim()
 if ($body -match '[^\x09\x0A\x0D\x20-\x7E]') { throw "The $Version notes have non-ASCII characters (emoji, arrows, dashes) - plain text only" }
 [IO.File]::WriteAllText($notes, $body, $Utf8)
+if ($NotesOnly) {
+    gh release edit $Tag --repo $Slug --notes-file $notes
+    if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+    Write-Host "Notes of SurrounSync $Version updated: https://github.com/$Slug/releases/tag/$Tag"
+    return
+}
 
 if (-not $NoBuild) { & (Join-Path $PSScriptRoot 'build-release.ps1') }
 # the zip + version.json the launcher installs from (make-modzip.py); version.json names this version and this zip
