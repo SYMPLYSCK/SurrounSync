@@ -17796,7 +17796,11 @@ def reshade_follows_the_syncfx_switch():
     print("reshade_follows_the_syncfx_switch")
     src = os.path.join(os.environ["USERPROFILE"], "Desktop", "DreadFX", "mod", "SyncFX", "Scripts", "syncfx", "reshade.lua")
     if not os.path.exists(src):
-        check(False, "SyncFX's reshade.lua is at %s" % src)
+        # SyncFX is a repository of its own that GitHub's machine doesn't have: not tested there. Here it has to be found
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("  SKIPPED: SyncFX's repository isn't on this machine")
+        else:
+            check(False, "SyncFX's reshade.lua is at %s" % src)
         return
     d = tempfile.mkdtemp(prefix="reshade-")
     try:

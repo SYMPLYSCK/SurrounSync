@@ -2,7 +2,11 @@
 
 Both players need the same version. The game checks this when you connect and tells you if they differ.
 
-## Unreleased
+## 1.3.0 (2026-12-29)
+
+**SurrounSync 1.3.0 takes up to 6 players into one world and gives every guest the host's version of it.** Everyone you play with has to update: it doesn't play with 1.2.1 or older.
+
+Please note: this version was tried with two real games on one PC. Games with three or more people were only simulated, so if something looks different for one of you, send a bug report.
 
 **Up to 6 players**
 - A world now takes up to 6 players, the host and 5 guests. MAX PLAYERS in the host rules goes from 2 to 6.
@@ -10,7 +14,6 @@ Both players need the same version. The game checks this when you connect and te
   host's game runs the world for everyone.
 - If MAX PLAYERS was at 4, the old maximum, it is now at 6. Set it back to 4 if you want it that way. A 2 or 3 stays.
 - Cars take up to 6 people, and every friend has their own color on the minimap and the friend arrow.
-- Everyone in a game needs this version. It doesn't play with 1.2.1 or older.
 
 **Find your friends**
 - A small arrow slides along the edge of your screen and points to each friend who is out of view, in the color of their
