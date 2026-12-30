@@ -45,12 +45,18 @@ function members.last_invite()
     return last_invite
 end
 
+-- an invite answered "already_member": the membership is there, only its key isn't on this PC
+local MEMBER_ALREADY = "You're already a member of that Realm. If it isn't in your list, press VERIFY WITH STEAM to get it back."
+
 -- ADD REALM: redeem a code a member sent
 function members.redeem(code)
     code = tostring(code or ""):gsub("%s", "")
     if not realm.enabled() or code == "" then return end
     realm.send("redeem", code, function(ok, w, text)
-        if not ok then say("That invite code didn't work (" .. text .. ").", "bad"); return end
+        if not ok then
+            say(w[1] == "already_member" and MEMBER_ALREADY or ("That invite code didn't work (" .. text .. ")."), "bad")
+            return
+        end
         say("You're a member of " .. (table.concat(w, " ", 2) ~= "" and table.concat(w, " ", 2) or "the Realm") .. " now.", "good")
         realm.send("list", "")
     end)
@@ -73,6 +79,80 @@ function members.use_key(text)
         say("Key accepted: " .. (table.concat(w, " ", 2) ~= "" and table.concat(w, " ", 2) or "the Realm") .. " is back in your REALMS tab.", "good")
         realm.send("list", "")
     end)
+end
+
+-- ---- VERIFY WITH STEAM: a Realm whose key is gone from this PC ----
+
+-- The bridge runs the Steam sign-in and keeps the keys; here only what the player is told about it.
+local VERIFY_LIMIT = 330     -- s: the bridge gives up after 5 min, so this only catches one that has died
+local verify = nil           -- { at = os.time(), started = the bridge is waiting for the sign-in } while one is on
+local VERIFY_FAILED = {
+    other_account = "That was a different Steam account. Sign in with the one you play SurrounDead on.",
+    timeout = "The Steam sign-in timed out. Press VERIFY WITH STEAM to try again.",
+    no_answer = "The Steam connection didn't answer. Try again in a moment.",
+    steam_down = "Steam didn't answer. Try again in a few minutes.",
+    not_verified = "Steam didn't confirm the sign-in. Please try again.",
+    slow_down = "Too many tries. Wait a while, then try again.",
+    not_found = "VERIFY WITH STEAM isn't switched on yet.",
+}
+
+local function told(msg, kind) notify.show(msg, kind, "realm_verify", true) end
+local function verify_failed(code, text)
+    verify = nil
+    local why = tostring(text or code)
+    if why:sub(1, #tostring(code) + 1) == tostring(code) .. " " then why = why:sub(#tostring(code) + 2) end
+    told(VERIFY_FAILED[code] or ("Couldn't verify with Steam (" .. why .. ")."), "bad")
+end
+
+function members.verifying() return verify ~= nil end
+
+function members.verify()
+    if not realm.enabled() or verify then return end
+    local mine = { at = os.time() }
+    verify = mine
+    realm.send("recover", "", function(ok, w, text)
+        if verify ~= mine then return end   -- (cancelled meanwhile)
+        -- (no answer in time is the bridge not answering, not a sign-in that ran out)
+        if not ok then verify_failed(w[1] == "timeout" and "no_answer" or w[1], text); return end
+        mine.started = true
+        told("Sign in to Steam in the window that opened, then come back to the game.", "info")
+    end)
+end
+
+-- the same sign-in in the default browser (the Steam window didn't open, or is signed in as someone else)
+function members.verify_browser()
+    if not (verify and verify.started) then return end
+    realm.send("recover", "browser", function(ok, w, text)
+        -- (no_recovery: Steam has answered already, the outcome is on its way)
+        if not ok and w[1] ~= "no_recovery" then told("Couldn't open your browser (" .. text .. ").", "bad") end
+    end)
+end
+
+function members.verify_cancel()
+    if not verify then return end
+    verify = nil
+    realm.send("recover", "cancel")
+end
+
+-- "done <n> <names hosted right now>" or "failed <code> <text>"; an earlier sign-in's line is never taken for this
+-- one's (nothing is read before the bridge answered that this one is waiting)
+local function verify_check()
+    if not verify then return end
+    local r = verify.started and realm.recovery()
+    if r and r.state == "failed" then verify_failed(r.code, r.text); return end
+    if r and r.state == "done" then
+        verify = nil
+        local n, hosted = tonumber(r.code) or 0, r.text or ""
+        local msg = n > 0 and string.format("Done: %d Realm%s back on this PC.", n, n == 1 and " is" or "s are") or ""
+        if hosted ~= "" then
+            msg = msg .. (n > 0 and " " or "") .. "Being played right now, so left alone: " .. hosted
+                .. ". Press VERIFY WITH STEAM again after that game."
+        end
+        told(msg ~= "" and msg or "There are no lost Realms to bring back for your Steam account.", n > 0 and "good" or "info")
+        if n > 0 then realm.send("list", "") end
+        return
+    end
+    if os.time() - verify.at > VERIFY_LIMIT then verify_failed("timeout") end
 end
 
 -- ---- the public server list (REALMS page, SERVERS) ----
@@ -172,8 +252,11 @@ local function poll()
     redeemed[code] = true
     if realm.find(id) then log.info("realmmembers: already a member of " .. id); return end
     log.info("realmmembers: the host added me to Realm " .. id)
-    realm.send("redeem", code, function(ok, _, text)
-        if not ok then say("Couldn't join the Realm " .. name .. " (" .. text .. ").", "bad"); return end
+    realm.send("redeem", code, function(ok, w, text)
+        if not ok then
+            say(w[1] == "already_member" and MEMBER_ALREADY or ("Couldn't join the Realm " .. name .. " (" .. text .. ")."), "bad")
+            return
+        end
         say("You're now a member of the Realm " .. (name ~= "" and name or id) .. ". Find it in your REALMS tab.", "good")
         realm.send("list", "")
     end)
@@ -184,6 +267,7 @@ function members.tick(dt)
     poll_in = poll_in - dt
     if poll_in > 0 then return end
     poll_in = POLL
+    verify_check()
     if peers.role() == "guest" or require("mirror.menu").role() == "guest" then poll() end
 end
 

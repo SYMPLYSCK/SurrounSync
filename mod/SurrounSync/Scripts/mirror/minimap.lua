@@ -52,7 +52,8 @@ local ARROW, DOT = 26, 12      -- the arrow (T_Player); the dot drawn in its pla
 local LETTER_IN = 17           -- px from the disc's edge to a compass letter's centre
 local MARK, MAX_MARKS = 20, 24 -- a marker icon's size (px); the most markers drawn
 local EDGE_R = SIZE / 2 - MARK / 2 - 1   -- px from the centre: markers farther out ride the rim here
-local MATE_D, MAX_MATES = 12, 3 -- another player's dot (px); the most players drawn (4-player co-op)
+local MATE_D = 12              -- another player's dot (px)
+local MAX_MATES = require("mirror.version").MAX_PLAYERS - 1   -- the most of them drawn: everyone else (MATE_C has a colour for each)
 local BIG_DOT = 0.6            -- the big map's dot: the marker's 24 px icon at this scale
 local BIG_TRIES = 3            -- big-map markers that couldn't be made before giving up for the session
 local GPS_EVERY, DATA_EVERY, MARKS_EVERY, COMPASS_EVERY, MATES_EVERY = 0.5, 2.0, 0.5, 1.0, 0.5
@@ -80,6 +81,8 @@ local MATE_C = {
     { R = 0.20, G = 0.85, B = 1.00, A = 1 },
     { R = 1.00, G = 0.78, B = 0.15, A = 1 },
     { R = 0.72, G = 0.45, B = 1.00, A = 1 },
+    { R = 0.35, G = 1.00, B = 0.30, A = 1 },
+    { R = 1.00, G = 0.40, B = 0.75, A = 1 },
 }
 
 local on, loaded = false, false
@@ -94,7 +97,7 @@ local cmp ={ w = nil, for_pc = nil, find_at = 0.0, hidden = nil,   -- the game's
              up_w = nil, up_at = 0.0, up = false }   -- (the compass's visibility as last read, and when)
 local mark_look = {}                               -- marker addr -> { tex, color } read at the last sweep
 local view = { w = nil, built_for = nil, broken = false, shown = false }
-local mates, mates_in = {}, 0.0                    -- { a = actor, key = addr, color } of the other players here
+local mates, mates_at = {}, 0.0                    -- { a = actor, key = addr, color } of the other players here; the next scan
 local big = { mw = nil, by = {}, open = false, fails = 0, said = false }   -- the big map's dots: addr -> widget
 
 -- the map image's top-left corner in the map canvas and its side (px), for the player at world (x, y) on a map
@@ -297,9 +300,9 @@ local function scan_mates()
     mates = list
 end
 
-local function mates_due(dt, now)
-    mates_in = mates_in - dt
-    if now or mates_in <= 0 then mates_in = MATES_EVERY; scan_mates() end
+-- (by the clock, not by the caller's dt: the minimap, the big map and the friend arrow all ask in one frame)
+local function mates_due(now)
+    if now or clock >= mates_at then mates_at = clock + MATES_EVERY; scan_mates() end
 end
 
 local function mate_at(m)
@@ -562,7 +565,7 @@ local function update(dt)
         marks_in, sweep_at = 0.0, 0.0   -- (worn again: looked for at once)
     end
     place_marks(l.X, l.Y, up)
-    mates_due(dt)
+    mates_due()
     place_dots(l.X, l.Y)
 end
 
@@ -638,7 +641,7 @@ local function update_big(dt, open)
     if not util.same(big.mw, mw) then big.by, big.mw = {}, mw end
     local opened = not big.open
     big.open = true
-    mates_due(dt, opened)
+    mates_due(opened)
     local seen = {}
     for _, m in ipairs(mates) do
         if m.color and util.valid(m.a) then
@@ -706,6 +709,11 @@ end
 function minimap.shown() return view.shown and util.valid(view.w) end
 function minimap.bottom() if minimap.shown() then return minimap.TOP + SIZE + 12 end end
 function minimap.on() if not loaded then load() end; return on end
+-- for the friend arrow (friendarrow.lua), whether the minimap itself shows or not: the other players here with their
+-- colours, where one of them is now, and whether the big map or a menu covers the view
+function minimap.mates() mates_due(); return mates end
+minimap.mate_at = mate_at
+function minimap.covered() return map_open or cursor_up() end
 
 function minimap.set(v)
     if not loaded then load() end
@@ -726,7 +734,7 @@ local function forget_world()
     data, data_in, data_said, gps, gps_in = nil, 0.0, false, false, 0.0
     comp, comp_for, marks, marks_in = nil, nil, {}, 0.0
     mark_actors, mark_look, sweep_at, mark_n, map_open, map_in = {}, {}, 0.0, nil, false, 0.0
-    mates, mates_in = {}, 0.0
+    mates, mates_at = {}, 0.0
     cmp.up_w, cmp.up_at = nil, 0.0
     big.by, big.mw, big.open = {}, nil, false   -- the old world's widgets are freed: dropped without touching them
     cmp.w, cmp.for_pc, cmp.find_at, cmp.find_gap, cmp.hidden = nil, nil, 0.0, nil, nil

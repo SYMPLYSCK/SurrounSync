@@ -221,9 +221,11 @@ function power.tick(dt)
         for id, k in pairs(known) do out[#out + 1] = line(id, { kind = k.kind, on = k.on, fuel = k.fuel and math.floor(k.fuel) }) end
         table.sort(out)
         local s = table.concat(out, "\n")
-        if s ~= last_blob then last_blob = s; link.put_blob("power", s) end
+        -- (a name of its own: under the channel's, "power", the guest's channel:pump above read the list first and dropped
+        -- it as no message - what already ran when somebody joined never came on there. Found by reading 2026-12-29.)
+        if s ~= last_blob then last_blob = s; link.put_blob("power_state", s) end
     elseif role ~= "host" and shared() then
-        local b = link.get_blob("power")
+        local b = link.get_blob("power_state")
         if b then
             host_lines = {}
             for s in b:gmatch("[^\n]+") do

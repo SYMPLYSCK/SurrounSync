@@ -360,10 +360,16 @@ local pickup_fn = function(self) util.safe(on_gone, "builds.pickup", self, "pick
 local destroy_fn = function(self) util.safe(on_gone, "builds.destroy", self, "destroyed") end
 local horde_done_fn = function(self) util.safe(on_gone, "builds.horde_done", self, "finished its horde") end
 
+-- One bedtags per game, for every guest's copy of this module: the main one starts and ticks it
+local function main_copy()
+    local ok, m = pcall(function() return peers.main("mirror.builds") end)
+    return not ok or m == nil or m == builds
+end
+
 function builds.tick(dt)
     util.safe(doorlock.tick, "doorlock.tick", dt)   -- (door locks hold with build sharing off too)
     if role == "off" then return end
-    util.safe(bedtags.tick, "bedtags.tick", dt)
+    if main_copy() then util.safe(bedtags.tick, "bedtags.tick", dt) end
     if shared() then
         local obj, comp
         pcall(function() comp = game.player().BuildingComponent end)
@@ -435,7 +441,13 @@ function builds.init(c, r, s)
     game.on_world_reset(forget_world)
     cfg, role, session = c, r, s
     if cfg.build_sync == false then role = "off" end
-    bedtags.init(s, function(p) channel:send(p) end, shared)
+    -- (a name given here goes to every guest: started by each copy, only the last guest to join heard it, 2026-12-29)
+    if main_copy() then
+        bedtags.init(s, function(p)
+            channel:send(p)
+            peers.relay("mirror.builds", builds, function(m) m.relay_send(p) end)
+        end, shared)
+    end
     doorlock.init(s, function() return require("mirror.localdir").get() .. "\\mirror_coop_lock_id_" .. tostring(r) .. ".txt" end)
     log.info("builds: " .. (role == "off" and "off" or "builds are shared"))
 end

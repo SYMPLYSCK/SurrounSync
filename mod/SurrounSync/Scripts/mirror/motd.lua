@@ -48,7 +48,9 @@ function motd.parse(s, t)
     return { id = id, expires = exp, text = text }
 end
 
-function motd.current() return motd.parse(fs.read(dir() .. FILE)) end
+function motd.current()
+    return motd.parse(require("mirror.link_mem").get(FILE:sub(2)) or fs.read(dir() .. FILE))
+end
 
 local function seen()
     if seen_id == nil then

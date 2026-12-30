@@ -933,7 +933,7 @@ function devtest.watch(cfg)
             probe_in = probe_in - dt
             if probe_in <= 0 then
                 probe_in, probe_posted = 2.0, now
-                ExecuteInGameThread(function()
+                util.post(function()
                     if probe_said == probe_posted then
                         log.warn(string.format("devtest: ExecuteInGameThread queue running again after %.1f s", os.clock() - probe_posted))
                     end
@@ -950,7 +950,7 @@ function devtest.watch(cfg)
         if poll_in > 0 then return end
         poll_in = 0.25
         local cmd = take()
-        if cmd then ExecuteInGameThread(function() util.safe(run, "devtest.watch", cmd) end) end
+        if cmd then util.post(function() util.safe(run, "devtest.watch", cmd) end) end
     end)
     poll_menu()
     log.info("devtest: watching " .. path)

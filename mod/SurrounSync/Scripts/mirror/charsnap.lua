@@ -25,6 +25,8 @@ local function take()
     if session.saving() or session.loading() then calm = false; return end
     if not calm then calm = true; return end
     calm = false
+    -- (a host's or solo player's own save: no session file to open for it every 4 s)
+    if not slotguard.is_coop(session.current_name()) then return end
     local t = slotguard.log_read()
     if not (t and t.step == "joined" and t.coop and session.current_name() == t.coop) then return end
     if not (t.realm or slotguard.is_own(t.own)) or not slotguard.has_character(t.coop) then return end

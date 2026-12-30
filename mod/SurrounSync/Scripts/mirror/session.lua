@@ -1170,6 +1170,7 @@ local function clear_runtime_actors()
             else failed = failed + 1 end
         end
     end
+    util.safe(function() require("mirror.prefabs").clear_old(PERSISTENT) end, "session.clear_sites")
     cleared_world = true
     game.reset_world()
     local top = {}

@@ -9,6 +9,7 @@
 
 local log = require("mirror.log")
 local link = require("mirror.link")
+local mem = require("mirror.link_mem")
 local fs = require("mirror.fs")
 local savefs = require("mirror.savefs")
 local slotguard = require("mirror.slotguard")
@@ -84,7 +85,7 @@ local function parse_realm(rest)
 end
 
 local function read_state()
-    local s = fs.read(link.dir() .. "\\mirror_realms.txt")
+    local s = mem.get("mirror_realms.txt") or fs.read(link.dir() .. "\\mirror_realms.txt")
     if not s or s:sub(-4) ~= "END\n" then return nil end
     local t = { list = {}, leases = {}, ops = {}, rules = {}, pub = {}, servers = {} }
     for line in s:gmatch("[^\n]+") do
@@ -123,6 +124,10 @@ local function read_state()
                 t.servers[#t.servers + 1] = { id = id, live = live == "1", locked = locked == "1", players = tonumber(n),
                     max = tonumber(max), ping = tonumber(ping), mine = mine == "1", name = name ~= "" and name or id }
             end
+        elseif k == "recover" then
+            -- "recover <waiting|done|failed> <n or code> <text>": the bridge's VERIFY WITH STEAM sign-in
+            local st, code, more = rest:match("^(%a+) (%S+) ?(.*)$")
+            if st then t.recovery = { state = st, code = code, text = more } end
         elseif k == "op" then
             local n, verb, res, more = rest:match("^(%d+) (%S+) (%a+) ?(.*)$")
             if n then t.ops[tonumber(n)] = { verb = verb, ok = res == "ok", text = more } end
@@ -149,6 +154,7 @@ function realm.tick(dt)
     if t then
         state.realms, state.realms_at, state.list, state.leases, state.rules = t.realms, t.realms_at, t.list, t.leases, t.rules
         state.pub, state.servers, state.servers_at = t.pub, t.servers, t.servers_at
+        state.recovery = t.recovery
     end
     -- answers are handed out after the walk: a handler that sends the next request adds to `pending`, and a
     -- table that grows during pairs() fails ("invalid key to 'next'" in-game: claim_new -> upload)
@@ -176,6 +182,8 @@ function realm.rules(id) return state.rules[id] end
 function realm.busy() return next(pending) ~= nil end
 -- the public server list: { listed, locked, from_list } for my Realm id (nil: an older bridge)
 function realm.pub(id) return state.pub[id] end
+-- the Steam sign-in as the bridge last had it: { state, code, text }, nil = none
+function realm.recovery() return state.recovery end
 -- the last browse's rows ({ id, live, locked, players, max, ping (ms or nil), mine, name }) and when it ran (unix s)
 function realm.servers() return state.servers, state.servers_at end
 

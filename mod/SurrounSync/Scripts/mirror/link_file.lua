@@ -1,4 +1,7 @@
--- File transport for the link (the bridge relays these files over Steam).
+-- File transport for the link (the bridge relays these files over Steam). While the bridge is reached through memory
+-- (link_mem.lua) the same names go through there and none of these files is opened.
+
+local mem = require("mirror.link_mem")
 
 local link = {}
 
@@ -6,7 +9,9 @@ local dir
 local me, peer
 local last_seq = -1
 
-local function path(name) return dir .. "\\mirror_link_" .. name .. ".txt" end
+local function pose_name(who) return "mirror_link_" .. who .. ".txt" end
+local function blob_name(name, who) return "mirror_" .. name .. "_" .. who .. ".txt" end
+local function path(who) return dir .. "\\" .. pose_name(who) end
 
 local base_dir
 function link.configure(c)
@@ -27,25 +32,45 @@ end
 -- names (a guest who becomes host reads "_guest"), and they'd come back as the other player's
 function link.remove_mine(names)
     if not (dir and me) then return end
+    mem.remove(pose_name(me))
     os.remove(path(me))
-    for name in pairs(names or {}) do os.remove(dir .. "\\mirror_" .. name .. "_" .. me .. ".txt") end
+    for name in pairs(names or {}) do
+        mem.remove(blob_name(name, me))
+        os.remove(dir .. "\\" .. blob_name(name, me))
+    end
 end
 
 local MAX_AGE = 5
 
 function link.send(seq, line)
-    local f = dir and me and io.open(path(me), "wb")
+    if not (dir and me) then return false end
+    local s = string.format("%d %d %s END\n", seq, os.time(), line)
+    if mem.put(pose_name(me), s) then return true end
+    local f = io.open(path(me), "wb")
     if not f then return false end
-    f:write(string.format("%d %d %s END\n", seq, os.time(), line))
+    f:write(s)
     f:close()
     return true
 end
 
-function link.poll()
-    local f = dir and peer and io.open(path(peer), "rb")
+local pose_ver
+local function pose_line()
+    if not (dir and peer) then return nil end
+    if mem.on() then
+        local s, v = mem.get(pose_name(peer))
+        if not s or v == pose_ver then return nil end
+        pose_ver = v
+        return s:match("^[^\n]*")
+    end
+    local f = io.open(path(peer), "rb")
     if not f then return nil end
     local s = f:read("*l")
     f:close()
+    return s
+end
+
+function link.poll()
+    local s = pose_line()
     if not s then return nil end
     s = s:gsub("\r$", "")
     local seq, stamp, payload = s:match("^(%d+) (%d+) (.*) END$")
@@ -58,13 +83,15 @@ end
 
 local blob_seen = {}
 -- (nil before the link is opened: session.recover put a blob then and raised 31 times a second, kit 2026-10-29 23:41)
-local function blob_path(name, who) return who and (dir .. "\\mirror_" .. name .. "_" .. who .. ".txt") or nil end
-local function open_blob(name, who, mode) local p = blob_path(name, who); return p and io.open(p, mode) or nil end
+local function open_blob(name, who, mode) return who and io.open(dir .. "\\" .. blob_name(name, who), mode) or nil end
 
 function link.put_blob(name, text)
+    if not me then return false end
+    local s = text .. "\nEND\n"
+    if mem.put(blob_name(name, me), s) then return true end
     local f = open_blob(name, me, "wb")
     if not f then return false end
-    f:write(text, "\nEND\n")
+    f:write(s)
     f:close()
     return true
 end
@@ -107,7 +134,22 @@ local function read_index()
     return true
 end
 
+local mem_seen = {}
+local function get_mem(name)
+    local s, v = mem.get(blob_name(name, peer))
+    if not s or v == mem_seen[name] then return nil end
+    if SLOW[name] and not due(name) then return nil end
+    mem_seen[name] = v
+    if s:sub(-5) ~= "\nEND\n" then return nil end
+    local body = s:sub(1, -6)
+    if body == blob_seen[name] then return nil end
+    blob_seen[name] = body
+    return body
+end
+
 function link.get_blob(name)
+    if not peer then return nil end
+    if mem.on() then return get_mem(name) end
     local indexed = read_index()
     local g = indexed and index.gen[name]
     if indexed then
@@ -136,10 +178,12 @@ function link.get_blob(name)
     return body
 end
 
-function link.reset_blob(name) blob_seen[name] = nil; next_read[name] = nil; index.seen[name] = nil; index.stale[name] = nil end
+function link.reset_blob(name)
+    blob_seen[name] = nil; next_read[name] = nil; index.seen[name] = nil; index.stale[name] = nil; mem_seen[name] = nil
+end
 
 function link.close()
-    if me then os.remove(path(me)) end
+    if me then mem.remove(pose_name(me)); os.remove(path(me)) end
 end
 
 return link

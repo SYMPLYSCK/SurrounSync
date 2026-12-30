@@ -44,6 +44,13 @@ local APPLY = {
         cfg.steam.test_port = math.floor(n)
         return true
     end,
+    -- off: the bridge is reached through files, as before link_mem.lua (to compare, or if memory misbehaves on a PC)
+    link_memory = function(cfg, v)
+        local b = onoff(v)
+        if b == nil then return false end
+        cfg.link_memory = b
+        return true
+    end,
     devtest = function(cfg, v) cfg.devtest = (v == "on" or v == "true"); return true end,
     -- off: no backpack names at all (none of names.lua's inventory hooks are registered)
     backpack_names = function(cfg, v)

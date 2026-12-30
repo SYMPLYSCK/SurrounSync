@@ -349,8 +349,103 @@ def t_public(L, tmp):
         check(words in note and code not in note, "server refuses the list (%s): plain words: %s" % (code, note))
 
 
+def t_verify(L, tmp):
+    """VERIFY WITH STEAM (DBG-20261227-002): the bridge does the sign-in and keeps the keys; the mod asks for it and
+    tells the player how it went from the bridge's "recover" line."""
+    print("VERIFY WITH STEAM")
+    lua = L.eval
+    L.execute('NOTES = {}; package.preload["mirror.notify"] = function() return { show = function(m, k) NOTES[#NOTES + 1] = { m, k } end } end;'
+              'package.preload["mirror.peers"] = function() return { each = function() end, role = function() return nil end } end;'
+              'package.preload["mirror.menu"] = function() return { role = function() return nil end } end;'
+              'members = require("mirror.realmmembers"); SENT = {}')
+    note = lambda: (lua("NOTES[#NOTES] and NOTES[#NOTES][1]") or "", lua("NOTES[#NOTES] and NOTES[#NOTES][2]"))
+    notes = lambda: lua("#NOTES")
+    tick = lambda: (lua("realm.tick(5)"), lua("members.tick(5)"))
+    last = lambda: lua("SENT[#SENT]") or ""
+
+    def start(extra=""):
+        """press VERIFY WITH STEAM and let the bridge answer that it is waiting; -> the command's number"""
+        L.execute("SENT = {}; members.verify()")
+        seq = int(last().split()[1])
+        state_file(tmp, "realms on 1\nrecover waiting 0 waiting for the Steam sign-in\nop %d recover ok waiting\nEND\n" % seq)
+        tick()
+        return seq
+
+    def result(seq, line):
+        state_file(tmp, "realms on 1\n%s\nop %d recover ok waiting\nEND\n" % (line, seq))
+        tick()
+
+    # (a line left from an earlier sign-in is not this one's)
+    state_file(tmp, "realms on 1\nrecover done 3 \nEND\n")
+    tick()
+    L.execute("members.verify()")
+    check(last().endswith(" recover") and lua("members.verifying()") is True, "the bridge is asked: " + last())
+    seq = int(last().split()[1])
+    tick()
+    check(notes() == 0 and lua("members.verifying()") is True, "an earlier sign-in's line isn't taken for this one's")
+    L.execute("members.verify(); members.verify_browser()")
+    check(lua("#SENT") == 1, "pressed again before the bridge answered: nothing more is sent")
+    state_file(tmp, "realms on 1\nrecover waiting 0 waiting for the Steam sign-in\nop %d recover ok waiting\nEND\n" % seq)
+    tick()
+    check("Sign in to Steam" in note()[0], "waiting: told to sign in: " + note()[0])
+    L.execute("members.verify_browser()")
+    check(last().endswith("recover browser"), "OPEN IN BROWSER: " + last())
+    state_file(tmp, "realms on 1\nrecover waiting 0 x\nop %d recover fail no_recovery no Steam sign-in is waiting\nEND\n"
+               % int(last().split()[1]))
+    n = notes()
+    tick()
+    check(notes() == n, "browser pressed after Steam had answered: nothing to say")
+    result(seq, "recover done 2 ")
+    check(note() == ("Done: 2 Realms are back on this PC.", "good") and lua("members.verifying()") is False,
+          "done: said how many: %s" % (note(),))
+    check(last().split()[2] == "list", "...and the list is asked for again: %r" % last())
+    n = notes()
+    tick()
+    check(notes() == n, "the same line is told once")
+
+    for line, want, kind in (
+            ("recover done 1 ", "Done: 1 Realm is back on this PC.", "good"),
+            ("recover done 0 ", "There are no lost Realms to bring back for your Steam account.", "info"),
+            ("recover done 0 My  Farm", "Being played right now, so left alone: My  Farm. Press VERIFY WITH STEAM again after that game.", "info"),
+            ("recover done 1 Big World, Other", "Done: 1 Realm is back on this PC. Being played right now, so left alone: Big World, Other. "
+                                                "Press VERIFY WITH STEAM again after that game.", "good"),
+            ("recover failed other_account that sign-in is another Steam account", "That was a different Steam account. Sign in with the one you play SurrounDead on.", "bad"),
+            ("recover failed timeout the Steam sign-in wasn't finished in time", "The Steam sign-in timed out. Press VERIFY WITH STEAM to try again.", "bad"),
+            ("recover failed not_verified Steam didn't confirm the sign-in", "Steam didn't confirm the sign-in. Please try again.", "bad"),
+            ("recover failed not_saved a Realm key couldn't be saved on this PC", "Couldn't verify with Steam (a Realm key couldn't be saved on this PC).", "bad")):
+        result(start(), line)
+        check(note() == (want, kind) and lua("members.verifying()") is False, "%s -> %s" % (line[:28], note()))
+
+    # the bridge refuses the start: an older server, too many tries
+    for reply, want in (("fail not_found not_found", "isn't switched on yet"), ("fail slow_down too many requests", "Too many tries")):
+        L.execute("SENT = {}; members.verify()")
+        state_file(tmp, "realms on 1\nop %d recover %s\nEND\n" % (int(last().split()[1]), reply))
+        tick()
+        check(want in note()[0] and lua("members.verifying()") is False, "%s: %s" % (reply.split()[1], note()[0]))
+
+    seq = start()
+    L.execute("members.verify_cancel()")
+    check(last().endswith("recover cancel") and lua("members.verifying()") is False, "CANCEL: " + last())
+    n = notes()
+    result(seq, "recover done 1 ")
+    check(notes() == n, "...and a cancelled sign-in's outcome isn't told")
+
+    # a bridge that dies during the sign-in: not waiting for ever
+    start()
+    L.execute("REAL_TIME = os.time; os.time = function() return REAL_TIME() + 400 end")
+    lua("members.tick(5)")
+    check("timed out" in note()[0] and lua("members.verifying()") is False, "no outcome in 330 s: " + note()[0])
+    L.execute("os.time = REAL_TIME")
+
+    # an invite for a Realm I already belong to: the way back is named
+    L.execute('SENT = {}; members.redeem("ABCD-EFGH-JKMN-PQRS")')
+    state_file(tmp, "realms on 1\nop %d redeem fail already_member you are already a member\nEND\n" % int(last().split()[1]))
+    tick()
+    check("VERIFY WITH STEAM" in note()[0] and "already a member" in note()[0], "already_member points at it: " + note()[0])
+
+
 def main():
-    for t in (t_commands, t_download, t_upload, t_chained, t_invite, t_public):
+    for t in (t_commands, t_download, t_upload, t_chained, t_invite, t_public, t_verify):
         tmp = tempfile.mkdtemp(prefix="realmlua_")
         try:
             t(make(tmp), tmp)

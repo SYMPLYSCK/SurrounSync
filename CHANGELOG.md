@@ -2,6 +2,72 @@
 
 Both players need the same version. The game checks this when you connect and tells you if they differ.
 
+## Unreleased
+
+**Up to 6 players**
+- A world now takes up to 6 players, the host and 5 guests. MAX PLAYERS in the host rules goes from 2 to 6.
+- Please note: 6-player games have not been performance tested. Make sure the player with the best PC hosts, because the
+  host's game runs the world for everyone.
+- If MAX PLAYERS was at 4, the old maximum, it is now at 6. Set it back to 4 if you want it that way. A 2 or 3 stays.
+- Cars take up to 6 people, and every friend has their own color on the minimap and the friend arrow.
+- Everyone in a game needs this version. It doesn't play with 1.2.1 or older.
+
+**Find your friends**
+- A small arrow slides along the edge of your screen and points to each friend who is out of view, in the color of their
+  dot on the minimap. No names, no distances. It hides when they're in view or right next to you. MY SETTINGS, NAME TAGS
+  has an ARROW button to turn it off.
+
+**One world for everyone**
+- Every game rolls some things of the map for itself at each load: land mines, hidden caches, keycard briefcases, special
+  items, area crates and random infestation nests. A guest now gets the host's, in the same spots.
+- Land mines, turrets, security cameras and barrels that go up for one player go up for everyone, and stay gone for
+  whoever joins later.
+- A code you read off a note now opens the keypad door in every player's game. Each game used to have a code of its own.
+- Trash you break up, a turret whose gun you take, an area's crate you open, the bosses beaten in an area and the water
+  left in a well are the same for all players.
+- Radios, the laboratory's stairwell lights and circuit boxes and the police station's lever work for everyone.
+- Doors and gates that were opened before somebody joined stand open for them too, and the same goes for generators, lights
+  and turrets that were already switched on. Leave and come back, and what you had opened or switched on yourself is still so.
+- A car a guest buys from the vehicle trader now stands in everyone's world and stays there. It used to exist for the buyer
+  only and could disappear after a while, with the money gone.
+- The observatory is held by the same people in every game.
+- Camps, crash sites and other event sites of the world you had loaded before no longer stay standing without their
+  containers. A guest could find such an empty site where the host had a full one.
+- Everyone sees the rock the zombie boss throws, not only the host.
+
+**Items**
+- Two players taking the same backpack or gun out of a storage or off a body in the same moment could cost one of them
+  another bag or gun of the same kind, even the backpack on their back. Now only the very item that was taken goes back,
+  and what you wear or hold is left alone.
+- Two players taking the same item in the same moment, from a storage or a body, could both keep it when it went into a
+  backpack or a pocket. It now goes back out of there too.
+- While the host sat in the pause menu, guests saw loot in containers that the host didn't have, and it was pulled out of
+  their bags afterwards. The host's game now goes on answering its guests from the pause menu, and a container stays empty
+  for a guest until the host's list is there.
+- Containers that refilled for a guest could be searched at the host but stayed empty for both. The host's game now
+  refills its own.
+- An item you took out of a storage inside a bag or box can be put into a storage again without vanishing.
+- Repairing an item in a shared storage and purifying water in one now reach the host. Before, the repair or the clean
+  water was gone again a moment later. The same goes for marking a container as storage.
+- The final wave's rewards of a horde beacon could bring copies of ordinary items along after a guest had left and
+  somebody joined again.
+
+**Realms**
+- Lost your key to a Realm, because of a new PC or a reinstalled Windows? VERIFY WITH STEAM on the REALMS page opens
+  Steam's own sign-in page and brings your Realms back. Your password is typed on Steam's page only, the mod never sees it.
+- On PCs whose IPv6 leads nowhere, everything with the Realm server could time out and bug reports took most of a minute to
+  send. The connector now tries all of the server's addresses at once and skips the ones that don't answer.
+
+**Smoother games**
+- The game and the connector now talk through memory instead of about a hundred small files a second. An antivirus or a
+  busy disk could hold one of those files and freeze the game with it.
+- Part of the mod could run beside the game's own thread and crash the game. It now always waits for the game's turn.
+- Hosting several friends takes less time out of every frame: what used to be worked out again for each guest is now done
+  once.
+- On a host with several guests, messages on the screen went away several times too fast. They now stay as long as they
+  should.
+- The name a host gives a bed reaches every guest, not only the one who joined last.
+
 ## 1.2.1 (2026-12-27)
 
 **SurrounSync 1.2.1 gets you back in after today's SurrounDead hotfix, and goes after the items that kept disappearing in storages.** It plays with 1.2.0, so you and your friends can update one at a time.

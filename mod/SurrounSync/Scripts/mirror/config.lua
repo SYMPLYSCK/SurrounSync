@@ -79,6 +79,8 @@ local config = {
     steam = {
         peer = "",                   -- a SteamID64 to connect to directly; empty = use the menu
     },
+    link_memory = true,              -- reach the bridge through one file kept in memory, not ~100 files a second
+                                     -- (link_mem.lua; false = files, as before 1.2.2)
     netsim = {                       -- fake lag for testing the file transport
         enabled = false,
         latency_ms = 80,

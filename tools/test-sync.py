@@ -2,7 +2,7 @@
 
     pip install --target <dir> lupa, set PYTHONPATH=<dir>, then: python tools/test-sync.py
 """
-import math, os, random, shutil, sys, tempfile
+import math, os, random, re, shutil, sys, tempfile
 
 try:
     from lupa.lua54 import LuaRuntime   # the game's Lua (plain `lupa` is the newest, 5.5 - other semantics)
@@ -13,7 +13,7 @@ except ImportError:
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (SURROUNSYNC_TEST_SCRIPTS: another copy of the scripts, e.g. an older commit's, for a before/after measurement)
 SCRIPTS = os.environ.get("SURROUNSYNC_TEST_SCRIPTS") or os.path.join(ROOT, "mod", "SurrounSync", "Scripts")
-failed = 0
+failed, ran = 0, []
 
 
 def check(cond, what):
@@ -300,6 +300,7 @@ def update_popup_tells_a_launcher_install_to_use_the_launcher():
             package.loaded["mirror.util"] = stub({ safe = function(f, _, ...) return f(...) end, error_count = function() return 0 end,
                                                    valid = function(o) return o ~= nil end })
             package.loaded["mirror.hostrules"] = stub({ my_value = function() return nil end })
+            package.loaded["mirror.version"] = stub({ MAX_PLAYERS = 6 })
             CARDS, ASKED, CLOCK, CMDS = {}, {}, 0, {}
             os.clock = function() return CLOCK end
             package.loaded["mirror.notify"] = stub({ show = function(t, k) CARDS[#CARDS + 1] = k .. ": " .. t end })
@@ -343,6 +344,7 @@ def menu_restarts_a_stopped_bridge_out_of_coop():
         end
         package.loaded["mirror.util"] = stub({ safe = function(f, _, ...) return f(...) end, error_count = function() return 0 end })
         package.loaded["mirror.hostrules"] = stub({ my_value = function() return nil end })
+        package.loaded["mirror.version"] = stub({ MAX_PLAYERS = 6 })
         CARDS, RESTARTS, ALIVE, WHY, CLOCK = {}, {}, false, "nosteam", 0
         os.clock = function() return CLOCK end
         package.loaded["mirror.notify"] = stub({ show = function(t, k) CARDS[#CARDS + 1] = k .. ": " .. t end })
@@ -500,11 +502,49 @@ def util_game_loop_runs_on_the_game_thread_loop():
         LoopInGameThreadWithDelay = function(ms, fn)
             LOOPS[#LOOPS + 1] = { ms = ms, fn = fn }
             local h = 100 + #LOOPS
-            if h == 101 then fn() end
+            if h == 101 then GAME = true; fn(); GAME = false end
             return h
         end
         util.game_loop(250, function() E = E + 1 end, "t.f")''')
     check(L.eval('#LOOPS') == 2 and L.eval('CANCELLED[1]') == 101, "bootstrap ran before its handle came back: loop started, bootstrap cancelled")
+    # DBG-20261229-001, measured in the kit 2026-12-29: UE4SS runs a LoopInGameThreadWithDelay pass from its
+    # ProcessEvent hook on whatever thread is there - 9 of 3782 passes off the game thread in 44 s, where it runs the
+    # mod's Lua beside the game thread's. Its frame loop runs from the engine tick: 0 of 4573.
+    L.execute('''fakes(); GAME = false; F = 0
+        util.game_loop(250, function() F = F + 1 end, "t.g"); GAME = true; run(1)
+        GAME = false; run(2); OFF = F; GAME = true; run(2)''')
+    check(L.eval('OFF') == 0 and L.eval('F') == 1, "a delay loop's pass off the game thread runs nothing (%s, then %s)" % (L.eval('OFF'), L.eval('F')))
+    L.execute('''fakes(); FRAMES, CLOCK = {}, 100; local clock = os.clock; os.clock = function() return CLOCK end
+        LoopInGameThreadAfterFrames = function(n, fn) FRAMES[#FRAMES + 1] = { n = n, fn = fn }; return 500 + #FRAMES end
+        function frame(i) for _, c in ipairs(CANCELLED) do if c == 500 + i then return end end; FRAMES[i].fn() end
+        GAME, N = true, 0
+        STOP = util.game_loop(250, function() N = N + 1; return N >= 3 end, "t.h")
+        frame(1); CLOCK = 100.2; frame(1); N0 = N
+        CLOCK = 100.26; frame(1); CLOCK = 100.3; frame(1); N1 = N
+        CLOCK = 100.52; frame(1); CLOCK = 100.8; frame(1); CLOCK = 101.1; frame(1); N2 = N
+        util.game_loop(5000, function() end, "t.slow")
+        GAME = false; Q = 0; util.game_loop(250, function() Q = Q + 1 end, "t.i"); BOOTN = #FRAMES
+        GAME = true; frame(3); CLOCK = 102; frame(4)
+        -- (its hook wasn't found in this game version: UE4SS raises, the delay loop takes over)
+        LoopInGameThreadAfterFrames = function() error("EngineTick hook is not available") end
+        util.game_loop(250, function() end, "t.j"); DELAY = #LOOPS
+        os.clock = clock; LoopInGameThreadAfterFrames = nil''')
+    check(L.eval('N0') == 0 and L.eval('N1') == 1, "the frame loop: a pass every 250 ms, not every frame (%s, %s)" % (L.eval('N0'), L.eval('N1')))
+    check(L.eval('N2') == 3 and L.eval('CANCELLED[1]') == 501, "...until fn says so (%s)" % L.eval('N2'))
+    check(L.eval('FRAMES[1].n') <= 3 and L.eval('FRAMES[2].n') <= 10, "...looked at often enough at a low frame rate too")
+    check(L.eval('BOOTN') == 3 and L.eval('#FRAMES') == 4 and L.eval('Q') == 1, "...and the bootstrap for one asked for off the game thread")
+    check(L.eval('DELAY') == 1 and L.eval('#ASYNCS') == 0, "no engine tick hook in UE4SS: the delay loop")
+    # one-off posts: the engine tick too, by name - the default is the settings file's, ProcessEvent for every player
+    L.execute('''EGameThreadMethod = { ProcessEvent = 0, EngineTick = 1 }; PM = {}
+        ExecuteInGameThread = function(fn, m) PM[#PM + 1] = tostring(m); fn() end
+        X = 0; R1 = util.post(function() X = X + 1 end)
+        ExecuteInGameThread = function(fn, m) PM[#PM + 1] = tostring(m); if m then error("EngineTick hook is not available") end; fn() end
+        R2 = util.post(function() X = X + 1 end)
+        EGameThreadMethod = nil; R3 = util.post(function() X = X + 1 end)
+        ExecuteInGameThread = nil; R4 = util.post(function() X = X + 1 end)''')
+    check(L.eval('table.concat(PM, " ")') == "1 1 nil nil" and L.eval('X') == 3, "util.post: on the engine tick, else as UE4SS does by default (%s, %s)"
+          % (L.eval('table.concat(PM, " ")'), L.eval('X')))
+    check(L.eval('R1 and R2 and R3') is True and L.eval('R4') is False, "...and says when there's no way")
     L.execute('IsInGameThread = nil')
 
 
@@ -810,6 +850,12 @@ def instances_walk_once_then_follow_beginplay():
     check(L.eval('R9') == 1 and L.eval('R10') == 2 and L.eval('WALKS') == L.eval('W0'),
           "a child started after the walk joins the parent's list through the parent's BeginPlay, no walk (%s, %s)"
           % (L.eval('R9'), L.eval('R10')))
+    # kit 2026-12-29: a class without a ReceiveEndPlay of its own ends without a word; its address comes back as another
+    L.execute('KID.cls = "Prefab_Q_C"; NEXT = actor("Prefab_Q_C"); NEXT.GetAddress = KID.GetAddress; '
+              'HOOKS["/Game/D.Master_C:ReceiveBeginPlay"]({ get = function() return NEXT end }); frame(2.0); '
+              'local l = util.instances("Master_C", { "/Game/D.Master_C" }); R11, R12 = #l, l[2] and util.class_name(l[2])')
+    check(L.eval('R11') == 2 and L.eval('R12') == "Prefab_Q_C",
+          "a new one at an ended one's address stays in the list (%s, %s)" % (L.eval('R11'), L.eval('R12')))
 
 
 def grouped_classes_share_one_walk():
@@ -1372,6 +1418,27 @@ def vehicles_seat_four_players_by_slot():
               'peer_seat = function() return 1 end } }; blobs_in.ride = "R Vehicle_Van_C_1 1"; vehicles.tick(0.1)')
     at = L.eval('GHOST_AT')
     check(at is not None and abs(at.X + 95) < 1e-6 and abs(at.Y - 100) < 1e-6, "a contested seat goes to the lower slot, the other moves to a free one")
+    # six in one car: the host drives, five passengers with five different spots, the same ones on every screen
+    want = {1: (0, -100), 2: (-95, 100), 3: (-95, -100), 4: (-95, 0), 5: (0, 0)}
+    for me in range(1, 6):
+        got = {}
+        for shown in range(1, 6):
+            if shown == me:
+                continue
+            L = setup("guest", me, shown)
+            L.execute('MAIN = { my_ride = function() return "Vehicle_Van_C_1", nil end }')
+            for s in range(1, 6):
+                if s not in (me, shown):
+                    L.execute('local s = ...; OTHERS[#OTHERS + 1] = { rides_in = function() return "Vehicle_Van_C_1" end, '
+                              'player_slot = function() return s end }', s)
+            L.execute('blobs_in.ride = "R Vehicle_Van_C_1"; vehicles.tick(0.1)')
+            at = L.eval('GHOST_AT')
+            got[shown] = at and (round(at.X), round(at.Y))
+        check(got == {s: p for s, p in want.items() if s != me}, "six in one car, seen by guest %d: everyone has a seat of their own (%s)" % (me, got))
+    L = setup("guest", 2, 3)
+    L.execute('blobs_in.ride = "R Vehicle_Van_C_1 9"; vehicles.tick(0.1)')
+    at = L.eval('GHOST_AT')
+    check(at is not None and abs(at.X) < 1e-6 and abs(at.Y + 100) < 1e-6, "a seat the car doesn't have is not used")
 
     # both get into the same car: the lower slot drives
     L = setup("guest", 1, 0)
@@ -1700,6 +1767,119 @@ def vehicles_seat_four_players_by_slot():
     listed = L.eval('LISTED')
     check("Vehicle_Van_C_1 " in listed and "Vehicle_Humvee2_C_3 " in listed,
           "the host's car list has its Humvee2 (game update 26303910) as well: %r" % listed)
+
+
+def a_car_a_guest_buys_is_everyones():
+    """Decompiled 2026-12-29: the vehicle trader's button takes the money and has the map's one spawner make the car, in
+    the buyer's game only. A guest's was no car of the host's world, so the host's next list took it away."""
+    print("a_car_a_guest_buys_is_everyones")
+
+    def side(role):
+        L = lua()
+        L.execute(FAKES + r"""
+            local role = ...
+            ROLE = role
+            BUGGY = "/Game/Blueprints/Vehicles/Types/Buggy/Vehicle_Buggy.Vehicle_Buggy_C"
+            util = require("mirror.util")
+            CARS, HOOKS, SENT, INBOX, WARNED = {}, {}, {}, {}, {}
+            util.ensure_hook = function(p, fn) HOOKS[p:match("([^%.]+)$")] = fn; return true end
+            util.cdo = function() return obj({ IsValid = function(_, a) return a == nil or a.dead ~= true end, SetActorSaveProperties = function() end }) end
+            package.loaded["mirror.events"] = { new = function() return { send = function() end, pump = function() end } end,
+                reliable = function(n) return { send = function(_, m) SENT[#SENT + 1] = n .. ":" .. m end,
+                    pump = function(_, f) local q = INBOX[n] or {}; INBOX[n] = nil; for _, m in ipairs(q) do f(m) end end } end }
+            PARENT = nil
+            PLAYER = obj({ GetAttachParentActor = function() return PARENT end, K2_SetActorLocation = function() end,
+                           K2_GetActorLocation = function() return { X = 4000, Y = 0, Z = 0 } end,
+                           K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end })
+            package.loaded["mirror.game"] = { player = function() return PLAYER end, on_widgets_cleared = function() end, on_world_reset = function() end,
+                world = function() return { SpawnActor = function(_, c, l) MADE_HERE = (MADE_HERE or 0) + 1; return car(c.cls, l.X) end } end }
+            package.loaded["mirror.ghost"] = { get = function() return nil end, set_seated = function() end, generation = function() return 1 end }
+            package.loaded["mirror.link"].peer_name = function() return "Peer" end
+            package.loaded["mirror.link"].tags = function() return nil end
+            N = role == "host" and 500 or 900   -- (each game numbers the cars it makes by itself)
+            function car(cls, x)
+                N = N - 1
+                local name = cls .. "_" .. N
+                local c = obj({ cls = cls, name = name, at = { X = x, Y = 0, Z = 100 }, FuelComponent = { CurrentFuel = 50, MaxFuel = 100 },
+                    VehicleHealthComponent = { CurrentHealth = 100, MaxHealth = 100 }, Colors = {}, VehicleColor = 0,
+                    Mesh = { SetMaterial = function() end, SetSimulatePhysics = function() end, SetPhysicsLinearVelocity = function() end,
+                             SetPhysicsAngularVelocityInDegrees = function() end },
+                    IsActorBeingDestroyed = function() return false end, IsA = function() return true end,
+                    GetVelocity = function() return { X = 0, Y = 0, Z = 0 } end,
+                    K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end,
+                    GetClass = function() return obj({ GetFullName = function() return "BlueprintGeneratedClass " .. BUGGY end }) end,
+                    GetFName = function() return { ToString = function() return name end } end,
+                    GetFullName = function() return cls .. " /Game/L.L:P." .. name end })
+                c.K2_GetActorLocation = function(self) return self.at end
+                c.K2_SetActorLocationAndRotation = function(self, l) self.at = { X = l.X, Y = l.Y, Z = l.Z } end
+                c.K2_TeleportTo = function(self, l) self.at = { X = l.X, Y = l.Y, Z = l.Z }; return true end
+                for _, k in ipairs({ "SetActorHiddenInGame", "SetActorEnableCollision", "SetActorTickEnabled", "VehicleEngineFX" }) do c[k] = function() end end
+                c.VehicleMovementComponent = { SetHandbrakeInput = function() end, SetBrakeInput = function() end,
+                                               SetThrottleInput = function() end, SetSteeringInput = function() end }
+                CARS[#CARS + 1] = c
+                return c
+            end
+            local function of(cls) local l = {} for _, c in ipairs(CARS) do if c.cls == cls and not c.dead then l[#l + 1] = c end end return l end
+            util.instances = function(c) return of(c), true end
+            CLASS = obj({ cls = "Vehicle_Buggy_C", GetFullName = function() return "BlueprintGeneratedClass " .. BUGGY end })
+            StaticFindObject = function(p) return p == BUGGY and CLASS or obj({}) end
+            local function P(v) return { get = function() return v end } end
+            SPAWNER = obj({ GetFullName = function() return "BP_VehicleTraderSpawner_C /Game/L.L:P.S_1" end,
+                            K2_GetActorLocation = function() return { X = 5000, Y = 0, Z = 100 } end,
+                            K2_GetActorRotation = function() return { Pitch = 0, Yaw = 0, Roll = 0 } end })
+            SPAWNER.SpawnVehicle = function(self, c)       -- the game's function, then the hooks on it (they run after)
+                local v = car(c.cls, 5000)
+                if HOOKS["BP_VehicleMaster_C:ReceiveBeginPlay"] then HOOKS["BP_VehicleMaster_C:ReceiveBeginPlay"](P(v)) end
+                if HOOKS["BP_VehicleTraderSpawner_C:SpawnVehicle"] then HOOKS["BP_VehicleTraderSpawner_C:SpawnVehicle"](P(self), P(c)) end
+            end
+            FindAllOf = function(c) if c == "BP_VehicleTraderSpawner_C" then return { SPAWNER } end return of(c) end
+            local lg = require("mirror.log"); lg.warn = function(m) WARNED[#WARNED + 1] = tostring(m) end
+            vehicles = require("mirror.vehicles")
+            vehicles.init({ mirror_vehicles = true }, role, { guest_in_world = function() return true end, in_world = function() return true end })
+            function run(n) for _ = 1, n do util.new_frame(); if util.run_jobs then util.run_jobs() end; vehicles.tick(0.1) end end
+            function up() local k = 0 for _, c in ipairs(CARS) do if c.at.Z > -1000 then k = k + 1 end end return k end
+            PARKED = car("Vehicle_Buggy_C", 9000); PARKED.name = "Vehicle_Buggy_C_1"
+            PARKED.GetFName = function() return { ToString = function() return "Vehicle_Buggy_C_1" end } end
+        """, role)
+        return L
+
+    H, G = side("host"), side("guest")
+    H.execute('run(60)')
+    first = H.eval('blobs_out.cars') or ""
+    check(first.count("\n") == 0 and first.startswith("Vehicle_Buggy_C_1 "), "(setup) the host lists its one car (%r)" % first)
+    G.execute('blobs_in.cars = ...; run(250)', first)
+    check(G.eval('up()') == 1, "(setup) the guest has it too")
+    G.execute('SPAWNER:SpawnVehicle(CLASS); BOUGHT = CARS[#CARS]')
+    told = list(G.eval('SENT').values())
+    check(len(told) == 1 and told[0].startswith("carbuy:B %s /Game/" % G.eval('BOUGHT.name')), "a guest's purchase is told to the host (%s)" % told)
+    # the host's next list comes from something else first: the car that was paid for stays
+    G.execute('blobs_in.cars = ...; run(60)', first.replace("9000", "9001"))
+    check(G.eval('up()') == 2, "a list of the host without it doesn't take the bought car away")
+    H.execute('INBOX.carbuy = { ... }; blobs_out.cars = nil; run(60)', told[0].split(":", 1)[1] if told else "")
+    second = H.eval('blobs_out.cars') or ""
+    check(H.eval('#CARS') == 2 and second.count("\n") == 2, "the host's trader puts the same car out and lists it (%d, %r)" % (H.eval('#CARS'), second))
+    check(H.eval('vehicles.car_named(...) == CARS[2]', G.eval('BOUGHT.name')), "...and knows it by the guest's name for it until then")
+    check(H.eval('#SENT') == 0, "...and doesn't tell it on as a purchase of its own")
+    G.execute('blobs_in.cars = ...; run(60)', second)
+    check(G.eval('#CARS') == 2 and G.eval('MADE_HERE') is None and G.eval('up()') == 2, "the guest's car becomes the host's: no second one, none gone (%s)" % G.eval('#CARS'))
+    check(G.eval('vehicles.car_named(...) == BOUGHT', H.eval('CARS[2].name')), "...under the host's name")
+    H.execute('INBOX.carbuy = { "B x /Game/Other/BP_Nuke.BP_Nuke_C", "B x", "B x /Game/Blueprints/Vehicles/../X.Vehicle_X_C" }; run(5)')
+    check(H.eval('#CARS') == 2, "anything but a car class is refused")
+    n = H.eval('blobs_out.cars').count("\n") + 1
+    H.execute('SPAWNER:SpawnVehicle(CLASS); run(60)')
+    check(H.eval('blobs_out.cars').count("\n") + 1 == n + 1 and H.eval('#SENT') == 0, "a car the host buys is listed as before")
+    # review 2026-12-29: matched by kind and place, the host's own purchase was taken for the guest's, and a second car
+    # was made where the guest drove. The host buys first here, the guest's comes into the same list
+    G.execute('SENT = {}; SPAWNER:SpawnVehicle(CLASS); BOUGHT = CARS[#CARS]; HAD = #CARS')
+    H.execute('SPAWNER:SpawnVehicle(CLASS); OWN = CARS[#CARS]; INBOX.carbuy = { ... }; run(60)', G.eval('SENT[1]').split(":", 1)[1])
+    pair = H.eval('CARS[#CARS].name')
+    G.execute('blobs_in.cars = ...; run(60)', H.eval('blobs_out.cars'))
+    check(G.eval('vehicles.car_named(...) == BOUGHT', pair) and not G.eval('vehicles.car_named(...) == BOUGHT', H.eval('OWN.name')),
+          "host and guest buy the same kind at once: the guest's own is the one the host made for it")
+    # the guest leaves: its names for cars mean nothing any more
+    H.execute('GONE = true; vehicles.init({ mirror_vehicles = true }, "host", { guest_in_world = function() return not GONE end }); run(5); GONE = false; run(60)')
+    check("=bought" not in H.eval('blobs_out.cars') and H.eval('vehicles.car_named(...)', G.eval('BOUGHT.name')) is None,
+          "a guest that left: its names for the cars are forgotten")
 
 
 def vehicles_keep_this_worlds_fuel():
@@ -3357,6 +3537,7 @@ def loot_guest(near=False):
         APPLIED = 0
         package.loaded["mirror.jig"] = {
             generate = function() end, contents_of = function() return {} end, flush_ui = function() end,
+            in_slots = function() return {} end,
             encode = function() return "" end, decode = function(s) return { s } end, is_empty = function() return false end,
             uid_str = function(x) return x end, full_path = function(x) return x end, guid = function(x) return x end,
             apply_contents = function(c, list) APPLIED = APPLIED + 1; LAST = list[1]; return 1, (list[1] == "two" and 1 or 0), 0, 0, {} end,
@@ -4582,7 +4763,9 @@ def crumb_keeps_the_last_64_steps():
         seqs = sorted(int(r.split()[0]) for r in rows)
         check(len(raw) == 64 * 100, "64 fixed-width slots (%d bytes)" % len(raw))
         check(seqs == list(range(7, 71)), "the newest 64 steps are kept (%s..%s)" % (seqs[0], seqs[-1]))
-        newest = [r for r in rows if r.split()[0] == b"70"][0]
+        check(all(re.match(rb"^\d+ \d\d:\d\d:\d\d [\d.]+ step \d+ *$", r) for r in rows) and all(len(r) == 99 for r in rows),
+              "each line is '<seq> <time> <clock> <step>' in its own slot (%r)" % rows[0])
+        newest = [r for r in rows if int(r.split()[0]) == 70][0]
         check(newest.rstrip().endswith(b"step 70"), "each line ends in its step (%r)" % newest[:60])
         # 2026-11-01: the one-line mirror_step.txt cost a second write per step (kit: ~0.7 ms/frame for both);
         # the ring's newest line is the current step, mirror_step.txt only points there
@@ -4647,9 +4830,10 @@ def coop_tab_in_a_realm_has_nothing_of_it():
                              "modlist", "itemclean", "names", "voice", "chat", "teleport", "compat", "version" }) do
             package.loaded["mirror." .. n] = stub()
         end
-        ROLE, STATE, REALM_ID, HOSTING = "guest", "joined", nil, nil
+        package.loaded["mirror.version"] = stub({ MAX_PLAYERS = 6 })
+        ROLE, STATE, REALM_ID, HOSTING, SLOTS = "guest", "joined", nil, nil, nil
         package.loaded["mirror.link"] = stub({ kind = function() return "steam" end, peer_name = function() return "K3YBOARD32" end,
-            lobby = function() return { players = {} } end, bridge_cmd = function() return true end })
+            lobby = function() return { players = {}, slots = SLOTS } end, bridge_cmd = function() return true end })
         package.loaded["mirror.session"] = stub({ state = function() return STATE end, realm_joined = function() return REALM_ID end })
         package.loaded["mirror.phase1"] = stub({ started = function() return ROLE end, connected = function() return true end })
         package.loaded["mirror.realmplay"] = stub({ hosting = function() return HOSTING end })
@@ -4675,6 +4859,11 @@ def coop_tab_in_a_realm_has_nothing_of_it():
     inert("a Realm host")
     L.execute('HOSTING = nil; M = TAB.model()')
     check(L.eval("M.headline") == "HOSTING" and L.eval("M.show_stop") is True, "plain hosting unchanged")
+    said = [L.eval("M.detail")]
+    for n in (5, 1):
+        L.execute("SLOTS = ...; M = TAB.model()", n)
+        said.append(L.eval("M.detail"))
+    check(said == ["Waiting for friends to join (up to %d)." % n for n in (5, 5, 1)], "nobody here yet: how many fit, by MAX PLAYERS (%s)" % said)
 
 
 def unanswered_join_keeps_the_friends_list():
@@ -5257,6 +5446,921 @@ def a_guest_move_between_two_containers_reaches_the_host():
     check(H.eval("GAVE") is None, "host: nothing is handed back or refused (%r)" % H.eval("GAVE"))
 
 
+def items_that_left_inside_a_bag_can_be_put_away_again():
+    """Report 2026-12-28 22:06 (guest, 1.2.1): "when transferring items from inventory to storage like lockers items
+    will vanish". The guest packed a magazine and a foregrip into an ammo tin in a crate and took the tin: one take,
+    for the tin. What was in it stayed paired with the host's items, so each one put into a locker later was dropped
+    as "taken for the other game's item", and the host's next list removed it. Same for what sits on a taken gun."""
+    print("items_that_left_inside_a_bag_can_be_put_away_again")
+    for role in ("guest", "host"):
+        G = loot_guest()
+        G.execute("ROLE = %r" % role)
+        G.execute(r"""
+            package.loaded["mirror.loot"] = nil
+            loot = require("mirror.loot")
+            loot.init({}, ROLE, { in_world = function() return true end })
+            local CL = PUMP:GetClass()
+            PUMP.BP_JigMultiplayer = COMP
+            BOX = obj({ loc = { X = 500, Y = 0, Z = 0 } })
+            BOX.K2_GetActorLocation = function() return BOX.loc end
+            BOX.GetClass = function() return CL end
+            BOX.IsA = function() return true end
+            BOX.IsActorBeingDestroyed = function() return false end
+            BCOMP = obj({ GetOwner = function() return BOX end })
+            BOX.BP_JigMultiplayer = BCOMP
+            util.instances = function() return { COMP, BCOMP }, true end
+            util.find_by_id = function(id) if id:find("@50,", 1, true) then return BOX end return PUMP end
+            util.find = function(da) return obj({ da = da }) end
+            CONT = { [COMP] = {}, [BCOMP] = {} }
+            local function mjc(c) return { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+                f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                    for i, it in ipairs(CONT[c]) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                        ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+                end } } end }) end }
+            end
+            COMP.MainJigContainers, BCOMP.MainJigContainers = mjc(COMP), mjc(BCOMP)
+            local J = package.loaded["mirror.jig"]
+            J.contents_of = function(c) return CONT[c] or {} end
+            J.subtree = function(c, uid) for _, it in ipairs(CONT[c] or {}) do if it.uid == uid then return { it } end end end
+            J.worth_sending = function() return false end
+            J.fill = function() return 0, 0 end
+            -- what the other game's list or put pairs: every item G<n> here is H<n> there
+            J.apply_contents = function(c)
+                local p = {}
+                for _, it in ipairs(CONT[c]) do p[#p + 1] = { uid = it.uid, want = { uid = (it.uid:gsub("^G", "H")) } } end
+                return #p, 0, 0, 0, p
+            end
+            J.add_item = function(c, da, n) CONT[c][#CONT[c] + 1] = { uid = NEXT, da = da, count = n }; return NEXT end
+            function w(x) return { get = function() return x end } end
+            local LC = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+            function removed(actor, uid) HOOKS[LC .. ":JigMP_OnItemRemoved"](w(actor), w(uid)) end
+            function added(actor, uid) HOOKS[LC .. ":JigMP_OnItemAdded"](w(actor), w(uid)) end
+            function esc(s) return (s:gsub("%p", "%%%0")) end
+            function find_sent(pat) for i = 1, #SENT do if SENT[i]:find(pat) then return SENT[i] end end end
+            function drop(c, uid) for i, it in ipairs(CONT[c]) do if it.uid == uid then table.remove(CONT[c], i); return end end end
+            function put(actor, c, uid, da, n)
+                CONT[c][#CONT[c] + 1] = { uid = uid, da = da, count = n or 1, cell = 9, rot = false, slot = 0 }
+                added(actor, uid); loot.tick(0.1); loot.tick(0.1)
+            end
+            ID_A, ID_B = "Container_FuelLoot_GasPump_C@10,0,0", "Container_FuelLoot_GasPump_C@50,0,0"
+            START = { { "G1", "DA_AmmoTin" }, { "G2", "DA_MP5Mag", 1 }, { "G3", "DA_CompactForegrip", 1 }, { "G4", "DA_Rifle" },
+                      { "G5", "DA_Pills" }, { "G6", "DA_Nail" }, { "G7", "DA_Rags" } }
+            loot.tick(0.1)
+            if ROLE == "guest" then
+                for _, s in ipairs(START) do CONT[COMP][#CONT[COMP] + 1] = { uid = s[1], da = "/Game/X." .. s[2], count = 1, parent = s[3] } end
+                open(); loot.tick(0.1)
+                HOOKS[REQ](nil, w(BCOMP)); loot.tick(0.1)
+                INBOX.lootc = { "C " .. ID_A .. " 0 one", "C " .. ID_B .. " 0 one" }; loot.tick(0.1)
+            else
+                -- the guest put them there: each is paired with the guest's own
+                for i, s in ipairs(START) do
+                    NEXT = s[1]
+                    INBOX.loot = { "A " .. ID_A .. " H" .. i .. " /Game/X." .. s[2] .. " 1 0 0 " .. i .. " -1:0:-1" }; loot.tick(0.1)
+                    CONT[COMP][i].parent = s[3]
+                end
+            end
+            for i = 1, 20 do loot.tick(0.1) end
+            -- the tin goes with what's in it; a loose rifle is taken in the same frame
+            SENT = {}
+            drop(COMP, "G1"); drop(COMP, "G2"); drop(COMP, "G3"); drop(COMP, "G4")
+            removed(PUMP, "G1"); removed(PUMP, "G4")
+            loot.tick(0.1); loot.tick(0.1)
+            TIN, RIFLE = find_sent("^" .. esc(ID_A) .. " H1 0 "), find_sent("^" .. esc(ID_A) .. " H4 0 ")
+            local n = 0
+            for _, p in ipairs(SENT) do if p:sub(1, #ID_A) == ID_A then n = n + 1 end end
+            TAKES = n
+            -- later: out of the tin, one into another container, one back into the first
+            for i = 1, 50 do loot.tick(0.1) end
+            SENT = {}
+            put(BOX, BCOMP, "G2", "/Game/X.DA_MP5Mag")
+            OTHER = find_sent("^A " .. esc(ID_B) .. " G2 ")
+            put(PUMP, COMP, "G3", "/Game/X.DA_CompactForegrip")
+            SAME = find_sent("^A " .. esc(ID_A) .. " G3 ")
+            -- what stayed behind is still paired: its late echo is no put, its take goes by the other game's id
+            SENT = {}
+            added(PUMP, "G5"); loot.tick(0.1); loot.tick(0.1)
+            ECHO = find_sent("^A ")
+            drop(COMP, "G5"); removed(PUMP, "G5"); loot.tick(0.1)
+            STAYED = find_sent("^" .. esc(ID_A) .. " H5 0 ")
+            -- left the first container without any event the mod sees, and turns up in the second
+            SENT = {}
+            drop(COMP, "G6")
+            put(BOX, BCOMP, "G6", "/Game/X.DA_Nail")
+            SILENT = find_sent("^A " .. esc(ID_B) .. " G6 ")
+            SILENT_TAKE = find_sent("^" .. esc(ID_A) .. " H6 0 ")
+            SZ = loot._sizes()
+        """)
+        check(G.eval("TIN") is not None and G.eval("RIFLE") is not None and G.eval("TAKES") == 2,
+              "%s: the tin and the rifle go as two takes by the other game's ids (%r, %r, %s)" % (role, G.eval("TIN"), G.eval("RIFLE"), G.eval("TAKES")))
+        check(G.eval("OTHER") is not None, "%s: what was in the tin, put into another container, is sent (%r)" % (role, G.eval("OTHER")))
+        check(G.eval("SAME") is not None, "%s: and put back into the same container too (%r)" % (role, G.eval("SAME")))
+        check(G.eval("ECHO") is None, "%s: a late added event for an item that stayed sends nothing (%r)" % (role, G.eval("ECHO")))
+        check(G.eval("STAYED") is not None, "%s: an item that stayed is still taken by the other game's id (%r)" % (role, G.eval("STAYED")))
+        check(G.eval("SILENT") is not None and G.eval("SILENT_TAKE") is not None,
+              "%s: an item that left without an event and turns up elsewhere is sent, and taken out of the first (%r, %r)"
+              % (role, G.eval("SILENT"), G.eval("SILENT_TAKE")))
+        check(G.eval("SZ.rev") == 1 and G.eval("SZ.alias") == 1,
+              "%s: only the item still there stays paired (rev %s, alias %s)" % (role, G.eval("SZ.rev"), G.eval("SZ.alias")))
+
+
+def water_purified_in_a_container_reaches_the_host():
+    """Report 2026-12-28 21:22 (guest, 1.2.1): a dirty canteen purified in the shared fridge was dirty again a moment
+    later. The game removes it with the container's own SERVER_RequestRemoveItem (taken for the window's no-room
+    clean-up, so no take was sent) and adds the clean one with AddNewItemToSlot (no added event, so no put): the host's
+    next list put the dirty one back and removed the clean one. The purifying tablets were used up."""
+    print("water_purified_in_a_container_reaches_the_host")
+    for hooks_first in (True, False):
+        G = loot_guest()
+        G.execute("INNER_FIRST = %s" % ("true" if hooks_first else "false"))
+        G.execute(r"""
+            PUMP.BP_JigMultiplayer = COMP
+            CONT = { { uid = "G1", da = "/Game/X.DA_DirtyWaterCanteen", count = 1, cell = 39, mother = "M0" },
+                     { uid = "G2", da = "/Game/X.DA_WaterCanteen", count = 1, cell = 3, mother = "M0" },
+                     { uid = "T1", da = "/Game/X.DA_WaterPurificationTablets", count = 5, cell = 7, mother = "M0" },
+                     { uid = "L1", da = "/Game/X.DA_LunchBox", count = 1, cell = 20, mother = "M0" },
+                     { uid = "G4", da = "/Game/X.DA_DirtyWaterBottle", count = 1, cell = 0, mother = "M1", parent = 4, holder = "L1" } }
+            COMP.MainJigContainers = { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+                f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                    for i, it in ipairs(CONT) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                        ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+                end } } end }) end }
+            local J = package.loaded["mirror.jig"]
+            J.contents_of = function(c) return c == COMP and CONT or {} end
+            J.subtree = function(c, uid) for _, it in ipairs(CONT) do if it.uid == uid then return { it } end end end
+            J.worth_sending = function() return false end
+            open(); loot.tick(0.1)
+            ID = SENT[1]:match("^Q (%S+)$")
+            INBOX.lootc = { "C " .. ID .. " 0 one" }
+            loot.tick(0.1)
+            function w(x) return { get = function() return x end } end
+            local P = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:"
+            local PURE = "/Game/JigSInventory/Jigsaw/Widgets/ItemOverItem/JigItemOverItemComp.JigItemOverItemComp_C:PurifyWater"
+            HOOKED = HOOKS[PURE] ~= nil
+            local function find(uid) for i, it in ipairs(CONT) do if it.uid == uid then return i, it end end end
+            -- the game's own order: remove 1 of the dirty one, add the clean one in its place, remove the tablets
+            local function remove(uid, n, callback)
+                local i, it = find(uid)
+                if it.count > n then it.count = it.count - n else table.remove(CONT, i) end
+                HOOKS[P .. "HandleLocalRequestConsumeItem"](w(COMP), w(uid), w(n))
+                HOOKS[P .. "SERVER_RequestRemoveItem"](w(COMP), w(COMP), w(uid), w(n), w(callback))
+            end
+            function purify(dirty, clean_uid, clean, tablets)
+                local _, d = find(dirty)
+                local grid = obj({ JigMultiplayerComp = COMP, ContainerID = d.mother })
+                local receiver = obj({ ItemUniqueID = dirty, ContainerMother = grid, SlotIndex = d.cell })
+                local dropped = obj({ ItemUniqueID = tablets, ContainerMother = grid, SlotIndex = 7 })
+                local at = { uid = clean_uid, da = clean, count = 1, cell = d.cell, mother = d.mother, parent = d.parent, holder = d.holder }
+                local function outer() if HOOKS[PURE] then HOOKS[PURE](w(obj({})), w(receiver), w(dropped)) end end
+                if not INNER_FIRST then outer() end
+                remove(dirty, 1, false)
+                CONT[#CONT + 1] = at
+                if tablets == "T1" then remove("T1", 3, true) end
+                if INNER_FIRST then outer() end
+            end
+            function esc(s) return (s:gsub("%p", "%%%0")) end
+            function sent(pat) local n = 0; for _, p in ipairs(SENT) do if p:find(pat) then n = n + 1 end end; return n end
+            function at(pat) for i, p in ipairs(SENT) do if p:find(pat) then return i end end return 0 end
+            SENT = {}
+            purify("G1", "G9", "/Game/X.DA_WaterCanteen", "T1")
+            loot.tick(0.1); loot.tick(0.1)
+            TAKE, PUT = at("^" .. esc(ID) .. " G1 0 "), at("^A " .. esc(ID) .. " G9 /Game/X%.DA_WaterCanteen 1 ")
+            TABLETS = sent("^" .. esc(ID) .. " T1 2 ")
+            CELL = sent("^A %S+ G9 .* 39:0:%-1")
+            OTHERS = sent(" G2 ") + sent(" G4 ")
+            -- one inside a lunch box in the fridge, with tablets out of the player's own bag
+            for i = 1, 30 do loot.tick(0.1) end
+            SENT = {}
+            -- (something else there the mod has seen no event for: not what the purifying made)
+            CONT[#CONT + 1] = { uid = "N1", da = "/Game/X.DA_Nails", count = 5, cell = 30, mother = "M0" }
+            purify("G4", "G10", "/Game/X.DA_WaterBottle", "B7")
+            loot.tick(0.1); loot.tick(0.1)
+            NAILS = sent(" N1 ")
+            INSIDE = sent("^" .. esc(ID) .. " G4 0 ") == 1 and sent("^A %S+ G10 ") == 1
+            ONCE = #SENT
+        """)
+        o = "hooks inside first" if hooks_first else "outer hook first"
+        check(G.eval("HOOKED") is True, "%s: PurifyWater is hooked" % o)
+        check(G.eval("TAKE") > 0 and G.eval("PUT") > G.eval("TAKE"),
+              "%s: the dirty canteen goes as a take, then the clean one as a put (%s, %s)" % (o, G.eval("TAKE"), G.eval("PUT")))
+        check(G.eval("CELL") == 1, "%s: the clean one names the cell it is in (%s)" % (o, G.eval("CELL")))
+        check(G.eval("TABLETS") == 1, "%s: 3 of the 5 tablets there are taken too (%s)" % (o, G.eval("TABLETS")))
+        check(G.eval("OTHERS") == 0, "%s: the other water there isn't touched (%s)" % (o, G.eval("OTHERS")))
+        check(G.eval("NAILS") == 0, "%s: only the purified one goes over, no other item of the container (%s)" % (o, G.eval("NAILS")))
+        check(G.eval("INSIDE") is True and G.eval("ONCE") == 2,
+              "%s: a bottle inside an item in the container too, nothing sent twice (%s, %d sent)" % (o, G.eval("INSIDE"), G.eval("ONCE")))
+
+
+def an_item_repaired_in_a_container_stays_repaired():
+    """Found 2026-12-29: a guest repairs a gun in a shared container. The game writes the new condition with
+    ServerFunc_UpdateDurabilityByUID on the container (all six repairs do, decompiled) and tells nobody: the host's
+    next list brought the old condition back, and the cleaning kit was used up."""
+    print("an_item_repaired_in_a_container_stays_repaired")
+    KEPT = r"""
+        CONT = { { uid = "G1", da = "/Game/X.DA_Rifle", count = 1, dx = 40, dy = 100 },
+                 { uid = "G2", da = "/Game/X.DA_CleaningKit", count = 1, dx = 90, dy = 90 },
+                 { uid = "G3", da = "/Game/X.DA_Vest", count = 1, dx = 10, dy = 50, parent = 1 } }
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return c == COMP and CONT or {} end
+        J.set_condition = function(h, x, y) h.dx, h.dy, WROTE = x, y, (WROTE or 0) + 1; return true end
+        function w(x) return { get = function() return x end } end
+        DUR = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:ServerFunc_UpdateDurabilityByUID"
+        function repair(comp, uid, x)
+            for _, it in ipairs(CONT) do if it.uid == uid then it.dx = x end end
+            if HOOKS[DUR] then HOOKS[DUR](w(comp), w(uid), w({ X = x, Y = 100 }), w(false)) end
+        end
+        function esc(s) return (s:gsub("%p", "%%%0")) end
+        function sent(pat) local n = 0; for _, p in ipairs(SENT) do if p:find(pat) then n = n + 1 end end; return n end
+    """
+    G = loot_guest()
+    G.execute("PUMP.BP_JigMultiplayer = COMP" + KEPT + r"""
+        open(); loot.tick(0.1)
+        ID = SENT[1]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID .. " 0 one" }
+        loot.tick(0.1)
+        HOOKED = HOOKS[DUR] ~= nil
+        SENT = {}
+        repair(COMP, "G1", 75.5); repair(COMP, "G2", 60); repair(COMP, "G1", 95)
+        loot.tick(0.1); loot.tick(0.1)
+        RIFLE, KIT, ALL = sent("^D " .. esc(ID) .. " %S+ 95%.000,100%.000 /Game/X%.DA_Rifle$"),
+            sent("^D " .. esc(ID) .. " %S+ 60%.000,90%.000 /Game/X%.DA_CleaningKit$"), #SENT
+        -- the player's own gun wears with every shot: nothing to do with a container
+        SENT = {}
+        OWN = obj({}); OWN.GetOwner = function() return PLAYER or obj({}) end
+        repair(OWN, "G1", 94); loot.tick(0.1); NOT_MINE = #SENT
+    """)
+    check(G.eval("HOOKED") is True, "guest: the game's condition write is hooked")
+    check(G.eval("RIFLE") == 1 and G.eval("KIT") == 1 and G.eval("ALL") == 2,
+          "guest: the repaired gun and the used kit are told once each, with what they are now (%s, %s, %s sent)"
+          % (G.eval("RIFLE"), G.eval("KIT"), G.eval("ALL")))
+    check(G.eval("NOT_MINE") == 0, "guest: a gun outside a shared container isn't told")
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.ghost"].get = function() return {} end
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        HERE = true
+        PUMP.BP_JigMultiplayer = COMP
+        util.find_by_id = function() return HERE and PUMP or nil end
+        A = "Container_FuelLoot_GasPump_C@10,0,0"
+    """ + KEPT + r"""
+        loot.tick(0.1)
+        function lists() local n = sent("^C "); SENT = {}; return n end
+        function got(...) SENT = {}; INBOX.loot = { ... }; for i = 1, 8 do loot.tick(0.1) end; return lists() end
+        function state() local o = {}; for _, it in ipairs(CONT) do o[#o + 1] = it.uid .. "=" .. it.dx .. "/" .. it.dy end; return table.concat(o, " ") end
+        L1 = got("D " .. A .. " G1 95.000,100.000 /Game/X.DA_Rifle"); S1 = state()
+        -- a uid this game doesn't know: the only one of its kind; more than its most, or less than none: never
+        L2 = got("D " .. A .. " Z9 999.000,999.000 /Game/X.DA_Vest"); S2 = state()
+        L3 = got("D " .. A .. " G2 -5.000,90.000 /Game/X.DA_CleaningKit"); S3 = state()
+        CONT[4] = { uid = "G4", da = "/Game/X.DA_Rifle", count = 1, dx = 5, dy = 100 }
+        L4 = got("D " .. A .. " Z9 50.000,100.000 /Game/X.DA_Rifle"); S4 = state()
+        L5 = got("D " .. A .. " Z9 50.000,100.000 /Game/X.DA_Axe", "D " .. A .. " G1 x,y /Game/X.DA_Rifle"); S5 = state()
+        -- repaired by the host: the guest gets the list with it
+        SENT = {}; repair(COMP, "G1", 100); for i = 1, 8 do loot.tick(0.1) end; OWN_LIST = lists()
+        -- the container isn't loaded at the host: the repair waits for it
+        for i = 1, 60 do loot.tick(0.1) end
+        HERE = false; got("D " .. A .. " G4 88.000,100.000 /Game/X.DA_Rifle"); WAITS = state()
+        HERE = true; for i = 1, 400 do loot.tick(0.1) end; LATE = state()
+    """)
+    check(H.eval("S1") == "G1=95.0/100 G2=90/90 G3=10/50" and H.eval("L1") == 1,
+          "host: the gun is repaired there too, and the guest gets the list with it (%s, %s)" % (H.eval("S1"), H.eval("L1")))
+    check("G3=50/50" in H.eval("S2"), "host: found by its kind, never better than new (%s)" % H.eval("S2"))
+    check("G2=0/90" in H.eval("S3") or "G2=0.0/90" in H.eval("S3"), "host: ...nor worse than none (%s)" % H.eval("S3"))
+    check(H.eval("S4").startswith("G1=95.0/100") and H.eval("S4").endswith("G4=5/100") and H.eval("L4") == 1,
+          "host: two of that kind and no pairing: neither is touched, the list says what is true (%s)" % H.eval("S4"))
+    check(H.eval("S5") == H.eval("S4"), "host: one not there, or nonsense: nothing changes (%s)" % H.eval("S5"))
+    check(H.eval("OWN_LIST") == 1, "host: its own repair reaches the guest (%s)" % H.eval("OWN_LIST"))
+    check("G4=5/100" in H.eval("WAITS") and "G4=88.0/100" in H.eval("LATE"),
+          "host: a container not loaded there is repaired once it is (%s, then %s)" % (H.eval("WAITS"), H.eval("LATE")))
+
+
+def a_take_out_of_a_bag_in_a_container_is_matched_by_kind():
+    """Found 2026-12-29: a take the host has no pairing for was matched by its kind only among what lies loose; the one
+    in a bag there was "none of it here", and the guest's was pulled out of its bag again."""
+    print("a_take_out_of_a_bag_in_a_container_is_matched_by_kind")
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        PUMP.BP_JigMultiplayer = COMP
+        A = "Container_FuelLoot_GasPump_C@10,0,0"
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return c == COMP and CONT or {} end
+        J.take = function(c, uid) for i, it in ipairs(CONT) do if it.uid == uid then table.remove(CONT, i); return true end end end
+        function left() local o = {}; for _, it in ipairs(CONT) do o[#o + 1] = it.uid end; return table.concat(o, " ") end
+        function gave() local n = 0; for _, p in ipairs(SENT) do if p:sub(1, 2) == "L " then n = n + 1 end end; return n end
+        J.is_bag = function(da) return da:find("DA_Bag", 1, true) ~= nil end
+        CONT = { { uid = "BAG", da = "/Game/X.DA_Bag", count = 1 }, { uid = "IN", da = "/Game/X.DA_Pills", count = 1, parent = 1 },
+                 { uid = "LOOSE", da = "/Game/X.DA_Pills", count = 1 } }
+        INBOX.loot = { A .. " Z1 0 1 /Game/X.DA_Pills 1" }; loot.tick(0.1); ONE = left()
+        INBOX.loot = { A .. " Z2 0 2 /Game/X.DA_Pills 1" }; loot.tick(0.1); TWO, GAVE2 = left(), gave()
+        INBOX.loot = { A .. " Z3 0 3 /Game/X.DA_Pills 1" }; loot.tick(0.1); THREE, GAVE3 = left(), gave()
+        -- a loaded gun in the crate, a filled tin in the bag, a magazine lying in the bag
+        J.is_bag = function(da) return da:find("DA_Bag", 1, true) ~= nil or da:find("DA_Tin", 1, true) ~= nil end
+        CONT = { { uid = "GUN", da = "/Game/X.DA_Gun", count = 1 }, { uid = "MAG", da = "/Game/X.DA_Mag", count = 1, parent = 1 },
+                 { uid = "AMMO", da = "/Game/X.DA_Ammo", count = 30, parent = 2 }, { uid = "BAG", da = "/Game/X.DA_Bag", count = 1 },
+                 { uid = "TIN", da = "/Game/X.DA_Tin", count = 1, parent = 4 }, { uid = "PILL", da = "/Game/X.DA_Pills", count = 1, parent = 5 } }
+        SENT = {}
+        INBOX.loot = { A .. " Z4 0 4 /Game/X.DA_Mag 1", A .. " Z5 0 5 /Game/X.DA_Ammo 30", A .. " Z6 0 6 /Game/X.DA_Tin 1" }; loot.tick(0.1)
+        KEPT, GAVE4 = left(), gave()
+        CONT[#CONT + 1] = { uid = "MAG2", da = "/Game/X.DA_Mag", count = 1, parent = 4 }
+        INBOX.loot = { A .. " Z7 0 7 /Game/X.DA_Mag 1" }; loot.tick(0.1); SPARE, GAVE5 = left(), gave()
+    """)
+    check(H.eval("KEPT") == "GUN MAG AMMO BAG TIN PILL" and H.eval("GAVE4") == 3,
+          "host: a gun's magazine, its rounds and a filled tin are left alone, the guest gives them back (%s, %s)" % (H.eval("KEPT"), H.eval("GAVE4")))
+    check(H.eval("SPARE") == "GUN MAG AMMO BAG TIN PILL" and H.eval("GAVE5") == 3,
+          "host: ...a spare magazine lying in the bag is the one that goes (%s, %s)" % (H.eval("SPARE"), H.eval("GAVE5")))
+    check(H.eval("ONE") == "BAG IN", "host: the loose one first (%s left)" % H.eval("ONE"))
+    check(H.eval("TWO") == "BAG" and H.eval("GAVE2") == 0, "host: then the one in the bag, nothing given back (%s left, %s)" % (H.eval("TWO"), H.eval("GAVE2")))
+    check(H.eval("THREE") == "BAG" and H.eval("GAVE3") == 1, "host: none left of it: the guest gives it back as before (%s)" % H.eval("GAVE3"))
+
+
+def a_put_into_a_container_just_refilled_finds_room():
+    """Review 2026-12-29: a refill leaves the host's container without grids until somebody opens it. A guest that had
+    it open then and put something in was told there is no room, and had to take it back."""
+    print("a_put_into_a_container_just_refilled_finds_room")
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        PUMP.BP_JigMultiplayer = COMP
+        CONT, GRIDS, ROLLS = {}, 0, 0
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return c == COMP and CONT or {} end
+        J.generate = function(c) if c == COMP then ROLLS = ROLLS + 1; GRIDS = 1 end end
+        J.add_item = function(c, da, n)
+            if GRIDS == 0 then return nil, "no room (0 container(s), 0 slot(s) tried)" end
+            local u = "H" .. (#CONT + 1); CONT[#CONT + 1] = { uid = u, da = da, count = n }; return u
+        end
+        COMP.MainJigContainers = { GetArrayNum = function() return GRIDS end, ForEach = function() end }
+        ID = "Container_FuelLoot_GasPump_C@10,0,0"
+        function refused() local n = 0; for _, p in ipairs(SENT) do if p:sub(1, 2) == "R " then n = n + 1 end end; return n end
+        INBOX.loot = { "A " .. ID .. " G1 /Game/X.DA_Pills 1 0 0 1 -1:0:-1" }; loot.tick(0.1)
+        INBOX.loot = { "A " .. ID .. " G2 /Game/X.DA_Soup 1 0 0 2 -1:0:-1" }; loot.tick(0.1)
+    """)
+    check(H.eval("#CONT") == 2 and H.eval("refused()") == 0, "host: both are in it, none handed back (%s in it, %s refused)" % (H.eval("#CONT"), H.eval("refused()")))
+    check(H.eval("ROLLS") == 1, "host: its loot was rolled once for it (%s)" % H.eval("ROLLS"))
+
+
+def a_part_taken_out_of_a_bag_just_put_in_is_not_doubled():
+    """Review 2026-12-29: a tin with a magazine in it is put into a locker and the magazine taken out again before the
+    host's next list. The take didn't say what the item was, so the host's "none here" (L) couldn't be followed: the
+    magazine stayed in both games."""
+    print("a_part_taken_out_of_a_bag_just_put_in_is_not_doubled")
+    G = loot_guest()
+    G.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        ME.BP_JigMultiplayer = obj({})
+        CONT, INV = {}, {}
+        COMP.MainJigContainers = { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) if c == COMP then return CONT end return INV end
+        J.subtree = function(c, uid) return uid == "G1" and CONT or nil end
+        J.worth_sending = function() return true end
+        GAVE = {}
+        J.take = function(c, uid, n) GAVE[#GAVE + 1] = uid .. ":" .. n; return true end
+        util.find = function(da) return obj({ da = da }) end
+        function w(x) return { get = function() return x end } end
+        local LC = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        open(); loot.tick(0.1)
+        ID = SENT[1]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID .. " 0 one" }; loot.tick(0.1)
+        CONT = { { uid = "G1", da = "/Game/X.DA_AmmoTin", count = 1, cell = 4 }, { uid = "G2", da = "/Game/X.DA_MP5Mag", count = 2, cell = 0, parent = 1, holder = "G1" } }
+        SENT = {}
+        HOOKS[LC .. ":JigMP_OnItemAdded"](w(PUMP), w("G1")); loot.tick(0.1); loot.tick(0.1)
+        PUT = SENT[1]
+        SENT = {}
+        table.remove(CONT, 2)
+        INV = { { uid = "G2", da = "/Game/X.DA_MP5Mag", count = 2 } }
+        HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w("G2")); loot.tick(0.1)
+        TAKE = SENT[1]
+        INBOX.loot = { "L " .. ID .. " G2" }; loot.tick(0.1)
+    """)
+    check((G.eval("PUT") or "").startswith("A "), "the tin goes out with what's in it (%r)" % G.eval("PUT"))
+    check("/Game/X.DA_MP5Mag" in (G.eval("TAKE") or ""), "the take of the magazine says what it is (%r)" % G.eval("TAKE"))
+    check(G.eval("#GAVE") == 1 and G.eval("GAVE[1]") == "G2:2", "the host has none loose: the guest gives both back, once (%r)" % G.eval("GAVE[1]"))
+
+
+def a_host_of_six_does_shared_work_once():
+    """Pre-release check 2026-12-29: every guest after the first has its own copy of phase1, and each ran the message
+    cards' clock (a message was gone 5 times too fast on a host with 5 guests) and read my pose for itself."""
+    print("a_host_of_six_does_shared_work_once")
+    L = lua()
+    L.execute(FAKES + r"""
+        util = require("mirror.util")
+        util.game_loop = function() end
+        local real = { ["mirror.util"] = 1, ["mirror.posepack"] = 1, ["mirror.track"] = 1, ["mirror.clockmap"] = 1, ["mirror.poseline"] = 1,
+                       ["mirror.version"] = 1, ["mirror.log"] = 1 }
+        local shared = {}
+        PEERS = { shared = function(n, i) shared[n] = shared[n] or i or {}; return shared[n] end }
+        local function auto(t)
+            return setmetatable(t or {}, { __index = function(s, k) local f = function() return nil end; rawset(s, k, f); return f end })
+        end
+        auto(PEERS)
+        READS, X = 0, 0
+        PLAYER = obj({ K2_GetActorLocation = function() READS = READS + 1; X = X + 1; return { X = X, Y = 2, Z = 3 } end,
+                       K2_GetActorRotation = function() return { Pitch = 0, Yaw = 90, Roll = 0 } end,
+                       GetVelocity = function() return { X = 0, Y = 0, Z = 0 } end })
+        -- one phase1 with stand-ins for everything it drives: RUNS[part] = { runs, total dt }
+        function load(tags)
+            local me = { runs = {}, sent = {} }
+            local mods = {}
+            mods["mirror.perf"] = auto({ naps = function() return { run = function() end, wake = function() end } end,
+                run = function(name, fn, a, b, dt, ...)
+                    local r = me.runs[name] or { 0, 0 }
+                    me.runs[name] = r
+                    r[1], r[2] = r[1] + 1, r[2] + (type(dt) == "number" and dt or 0)
+                    return fn(a, b, dt, ...)
+                end })
+            mods["mirror.link"] = auto({ open = function() return "a", "b" end, peer_name = function() return "Ann" end,
+                send = function(_, line) me.sent[#me.sent + 1] = line end })
+            mods["mirror.game"] = auto({ player = function() return PLAYER end, on_tick = function(f) me.tick = f end })
+            mods["mirror.session"] = auto({ where = function() return "own" end, in_world = function() return true end, state = function() return "idle" end })
+            mods["mirror.anim"] = auto({ count = function() return 0 end })
+            mods["mirror.away"] = auto({ wrap = function(s) return s end })
+            mods["mirror.peers"] = PEERS
+            local function ireq(n)
+                if real[n] then return require(n) end
+                mods[n] = mods[n] or auto()
+                return mods[n]
+            end
+            me.phase1 = assert(loadfile(package.searchpath("mirror.phase1", package.path), "t", setmetatable({ require = ireq }, { __index = _G })))("mirror.phase1")
+            me.phase1.init({ phase1 = { send_hz = 30, status_interval = 1e9, look_interval = 1e9, peer_timeout = 5, hold_after = 1, max_extrapolation = 0.2 } },
+                "host", tags and "1003" or nil, tags)
+            return me
+        end
+        MAIN = load(nil)
+        COPIES = {}
+        for i = 2, 5 do COPIES[#COPIES + 1] = load({ out = "to" .. i, inn = "from" .. i }) end
+        function frames(n, no_main)
+            for i = 1, n do
+                util.new_frame()
+                if not no_main then MAIN.tick(1 / 60) end
+                for _, c in ipairs(COPIES) do c.tick(1 / 60) end
+            end
+        end
+        frames(60)
+        function runs(m, part) return m.runs[part] and m.runs[part][1] or 0 end
+        function total(m, part) return m.runs[part] and m.runs[part][2] or 0 end
+        ALL_NOTIFY = 0
+        for _, m in ipairs({ MAIN, COPIES[1], COPIES[2], COPIES[3], COPIES[4] }) do ALL_NOTIFY = ALL_NOTIFY + runs(m, "notify") end
+        POSES = 0
+        for _, m in ipairs({ MAIN, COPIES[1], COPIES[2], COPIES[3], COPIES[4] }) do POSES = POSES + runs(m, "pose") end
+        SENT_MAIN, SENT_COPY = #MAIN.sent, #COPIES[1].sent
+        LINE_MAIN, LINE_COPY = MAIN.sent[#MAIN.sent], COPIES[4].sent[#COPIES[4].sent]
+        -- half of the copies on one frame, half on the next
+        SAME = 0
+        for i = 1, 20 do
+            local was = {}
+            for k, c in ipairs(COPIES) do was[k] = runs(c, "doors") end
+            frames(1)
+            local n = 0
+            for k, c in ipairs(COPIES) do n = n + runs(c, "doors") - was[k] end
+            if n == 2 then SAME = SAME + 1 end
+        end
+        local before = #COPIES[1].sent
+        frames(60, true)
+        ALONE = #COPIES[1].sent - before
+        pose = require("mirror.poseline").parse(LINE_COPY:match("^([^\t|]*)"))
+    """)
+    check(L.eval("ALL_NOTIFY") == 60, "the message cards' clock runs once a frame, whatever the number of guests (%s in 60 frames)" % L.eval("ALL_NOTIFY"))
+    check(L.eval("POSES") == L.eval("SENT_MAIN") and 25 <= L.eval("POSES") <= 31,
+          "my pose is read once for all of them (%s reads for %s sent on each link)" % (L.eval("POSES"), L.eval("SENT_MAIN")))
+    check(L.eval("SENT_COPY") == L.eval("SENT_MAIN"), "every link sends every pose (%s, %s)" % (L.eval("SENT_COPY"), L.eval("SENT_MAIN")))
+    check(L.eval("LINE_MAIN") == L.eval("LINE_COPY"), "the same line in both (%r)" % L.eval("LINE_COPY")[:60])
+    check(L.eval("pose ~= nil and pose.yaw == 90 and type(pose.sent) == 'number' and pose.move ~= nil and pose.aim ~= nil"),
+          "it reads back whole: place, clock, movement and aim")
+    check(L.eval('runs(MAIN, "doors")') >= 60 and 0.95 < L.eval('total(COPIES[1], "doors")') / L.eval('total(COPIES[1], "loot")') * 2 / 2 <= 1.05,
+          "a copy's quiet systems get all the time that passed (%.3f of %.3f s)" % (L.eval('total(COPIES[1], "doors")'), L.eval('total(COPIES[1], "loot")')))
+    # (and on the first one, when the world was entered)
+    check(L.eval('runs(COPIES[1], "doors")') * 2 <= L.eval('runs(COPIES[1], "loot")') + 2,
+          "...on every other frame (%s of %s)" % (L.eval('runs(COPIES[1], "doors")'), L.eval('runs(COPIES[1], "loot")')))
+    check(L.eval("SAME") == 20, "...half of the copies on one frame, half on the next (%s of 20)" % L.eval("SAME"))
+    check(L.eval("ALONE") >= 5, "a copy whose main link reads none for a while reads its own (%s in a second)" % L.eval("ALONE"))
+
+
+def a_bed_named_by_the_host_reaches_every_guest():
+    """Pre-release check 2026-12-29: each guest's copy of builds started the one bed-name module with its own sender, so
+    a name the host gave went to the guest who joined last and to nobody else."""
+    print("a_bed_named_by_the_host_reaches_every_guest")
+    L = lua()
+    L.execute(FAKES + r"""
+        package.loaded["mirror.game"] = { player = function() return nil end, world = function() return nil end,
+                                          on_widgets_cleared = function() end, on_world_reset = function() end }
+        BED = { inits = 0, ticks = 0, gone = function() end, placed = function() end, tick = function() BED.ticks = BED.ticks + 1 end,
+                init = function(s, send) BED.inits, BED.send = BED.inits + 1, send end }
+        package.loaded["mirror.bedtags"] = BED
+        package.loaded["mirror.doorlock"] = { tick = function() end, init = function() end }
+        util = require("mirror.util")
+        util.ensure_hook = function() return true end
+        COPIES = {}
+        package.loaded["mirror.peers"] = { main = function() return COPIES[1].m end, relaying = function() return false end,
+            relay = function(name, me, fn) for _, c in ipairs(COPIES) do if c.m ~= me then fn(c.m) end end end }
+        for i = 1, 3 do
+            local c = { sent = {} }
+            local function send(_, p) c.sent[#c.sent + 1] = p end
+            local ch = function() return { send = send, pump = function() end } end
+            local ev = { new = ch, reliable = ch, send = send }
+            local function ireq(n) if n == "mirror.events" then return ev end return require(n) end
+            c.m = assert(loadfile(package.searchpath("mirror.builds", package.path), "t", setmetatable({ require = ireq }, { __index = _G })))("mirror.builds")
+            COPIES[i] = c
+            c.m.init({}, "host", { in_world = function() return true end })
+        end
+        for i = 1, 10 do for _, c in ipairs(COPIES) do c.m.tick(0.02) end end
+        BED.send("N 1 2 3 Camp")
+        GOT = #COPIES[1].sent .. " " .. #COPIES[2].sent .. " " .. #COPIES[3].sent
+    """)
+    check(L.eval("GOT") == "1 1 1", "each of the three guests hears the name once (%s)" % L.eval("GOT"))
+    check(L.eval("BED.ticks") == 10, "the bed in view is looked at once a frame (%s in 10 frames)" % L.eval("BED.ticks"))
+
+
+def two_guests_taking_one_bag_lose_no_other_bag():
+    """Pre-release check 2026-12-29: two guests take the same backpack within a moment. The host took another one of
+    that kind out of the crate for the second guest, with everything in it (or, with none there, the guest was told to
+    give one back and its own worn backpack went)."""
+    print("two_guests_taking_one_bag_lose_no_other_bag")
+    H = loot_guest()
+    H.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        PUMP.IsA = function() return true end
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) return c == COMP and CONT or {} end
+        J.is_bag = function(da) return da:find("Backpack", 1, true) ~= nil end
+        -- (a bag goes whole, which fires no event in the game; anything else is consumed, which does)
+        LC = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        function w(x) return { get = function() return x end } end
+        J.take = function(c, uid)
+            for i, it in ipairs(CONT) do
+                if it.uid == uid then
+                    local out, whole = {}, J.is_bag(it.da)
+                    for k, x in ipairs(CONT) do if k ~= i and x.parent ~= i then out[#out + 1] = x end end
+                    for _, x in ipairs(out) do x.parent = x.pof and x.parent and (function() for n, y in ipairs(out) do if y.uid == x.pof then return n end end end)() or nil end
+                    CONT = out
+                    if whole then return true, "whole" end
+                    for _, m in ipairs(COPIES) do m.hook(w(PUMP), w(uid)) end
+                    return true
+                end
+            end
+        end
+        COMP.MainJigContainers = { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        -- the host has a copy of the module per guest
+        COPIES = {}
+        local relaying = false
+        local peers = { shared = function(_, t) return t end, main = function() return COPIES[1].loot end }
+        peers.relay = function(name, me, fn)
+            if relaying then return end
+            relaying = true
+            for _, m in ipairs(COPIES) do if m.loot ~= me then fn(m.loot) end end
+            relaying = false
+        end
+        package.loaded["mirror.peers"] = peers
+        function copy()
+            local m = { sent = {}, inbox = {} }
+            local function send(_, p) m.sent[#m.sent + 1] = p end
+            local ev = { send = send, reliable = function(name) return { send = send,
+                pump = function(_, fn) if name == "loot" then local q = m.inbox; m.inbox = {}; for _, p in ipairs(q) do fn(p) end end end } end }
+            local function ireq(n) if n == "mirror.events" then return ev end return require(n) end
+            local before = HOOKS; HOOKS = {}
+            m.loot = assert(loadfile(package.searchpath("mirror.loot", package.path), "t", setmetatable({ require = ireq }, { __index = _G })))("mirror.loot")
+            m.loot.init({}, "host", { in_world = function() return true end })
+            m.loot.tick(0.1)
+            m.hook = HOOKS[LC .. ":JigMP_OnItemRemoved"]
+            HOOKS = before
+            COPIES[#COPIES + 1] = m
+            return m
+        end
+        G1, G2 = copy(), copy()
+        function tick(n) for i = 1, n or 1 do for _, m in ipairs(COPIES) do m.loot.tick(0.1) end end end
+        function left() local o = {}; for _, it in ipairs(CONT) do o[#o + 1] = it.uid end; return table.concat(o, " ") end
+        function has(m, p) for _, x in ipairs(m.sent) do if x:find(p, 1, true) == 1 then return true end end return false end
+        ID, PACK, PILL = "Container_FuelLoot_GasPump_C@10,0,0", "/Game/X.DA_LargeBackpack", "/Game/X.DA_Pills"
+        CONT = { { uid = "A", da = PACK, count = 1 }, { uid = "a1", da = PILL, count = 1, parent = 1, pof = "A" },
+                 { uid = "B", da = PACK, count = 1 }, { uid = "b1", da = PILL, count = 1, parent = 3, pof = "B" } }
+        G1.inbox = { ID .. " A 0 1 " .. PACK .. " 1" }
+        tick()
+        ONE = left()
+        tick()
+        TOLD = has(G2, ID .. " A 0 ")
+        G2.sent = {}
+        G2.inbox = { ID .. " A 0 1 " .. PACK .. " 1" }
+        tick(3)
+        TWO, REFUSED = left(), has(G2, "L " .. ID .. " A *")
+        -- one this world never had under that name is still found by its kind (the pairing isn't there yet)
+        G2.sent = {}
+        G2.inbox = { ID .. " Z 0 2 " .. PACK .. " 1" }
+        tick(3)
+        THREE, REFUSED3 = left(), has(G2, "L ")
+    """)
+    check(H.eval("ONE") == "B b1", "host: the first guest's backpack goes, with what's in it (%r left)" % H.eval("ONE"))
+    check(H.eval("TOLD") is True, "host: the second guest is told at once that it's gone")
+    check(H.eval("TWO") == "B b1" and H.eval("REFUSED") is True,
+          "host: the second guest takes the same one: the other backpack stays, it gives its own back (%r left, %s)" % (H.eval("TWO"), H.eval("REFUSED")))
+    check(H.eval("THREE") == "" and H.eval("REFUSED3") is False,
+          "host: a backpack it has no pairing for is matched by its kind as before (%r left, %s)" % (H.eval("THREE"), H.eval("REFUSED3")))
+
+    G = loot_guest()
+    G.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        ME.BP_JigMultiplayer = obj({})
+        CONT, INV, GAVE, SLOTS = {}, {}, {}, {}
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) if c == COMP then return CONT end return INV end
+        J.in_slots = function() return SLOTS end
+        J.take = function(c, uid, n) GAVE[#GAVE + 1] = uid .. ":" .. n; return true end
+        PACK, LC = "/Game/X.DA_LargeBackpack", "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        function w(x) return { get = function() return x end } end
+        -- takes `uid` out of the crate, `inv` is what I carry then; the host has none of it `wait` seconds later
+        J.is_bag = function(da) return da == PACK end
+        function refused(uid, da, n, inv, wait, sure)
+            CONT = { { uid = uid, da = da, count = n } }
+            open(); loot.tick(0.1)
+            ID = ID or SENT[1]:match("^Q (%S+)$")
+            INBOX.lootc = { "C " .. ID .. " 0 one" }; loot.tick(0.1)
+            CONT, INV, GAVE = {}, inv, {}
+            HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w(uid)); loot.tick(0.1)
+            for i = 1, (wait or 0) * 10 do loot.tick(0.1) end
+            INBOX.loot = { "L " .. ID .. " " .. uid .. (sure and " *" or "") }; loot.tick(0.1)
+            return table.concat(GAVE, " ")
+        end
+        SLOTS = { WORN = true }
+        local worn = { uid = "WORN", da = PACK, count = 1 }
+        BOTH = refused("A", PACK, 1, { worn, { uid = "x", da = "/Game/X.DA_Pills", count = 1, parent = 1 }, { uid = "A", da = PACK, count = 1 } })
+        INBAG = refused("B", PACK, 1, { worn, { uid = "x", da = "/Game/X.DA_Pills", count = 1, parent = 1 }, { uid = "B", da = PACK, count = 1, parent = 1 } })
+        ALONE = refused("C", PACK, 1, { worn })
+        FULL = refused("D", PACK, 1, { { uid = "D", da = PACK, count = 1 }, { uid = "y", da = "/Game/X.DA_Pills", count = 1, parent = 1 } })
+        LATE = refused("E", PACK, 1, { { uid = "E", da = PACK, count = 1 }, { uid = "y", da = "/Game/X.DA_Pills", count = 1, parent = 1 } }, 20)
+        PILLS = refused("F", "/Game/X.DA_Pills", 2, { { uid = "MINE", da = "/Game/X.DA_Pills", count = 5 } })
+        -- the host saw that very one leave ("*"): out of the worn pack too, where most takes go
+        local function inside(uid, da, n) return { uid = uid, da = da, count = n, parent = 1 } end
+        SURE = refused("G", PACK, 1, { worn, inside("G", PACK, 1) }, 0, true)
+        SURE_WORN = refused("H", PACK, 1, { worn, inside("x", "/Game/X.DA_Pills", 1) }, 0, true)
+        SURE_LATE = refused("I", PACK, 1, { worn, inside("I", PACK, 1), { uid = "y", da = "/Game/X.DA_Pills", count = 1, parent = 2 } }, 20, true)
+        SURE_STACK = refused("J", "/Game/X.DA_Pills", 2, { worn, inside("few", "/Game/X.DA_Pills", 2), inside("many", "/Game/X.DA_Pills", 5) }, 0, true)
+        SURE_GUN = refused("K", "/Game/X.DA_Mag", 1, { { uid = "GUN", da = "/Game/X.DA_Rifle", count = 1 }, inside("K", "/Game/X.DA_Mag", 1) }, 0, true)
+    """)
+    check(G.eval("BOTH") == "A:1", "guest: the backpack it took goes back, not the one it wears (%r)" % G.eval("BOTH"))
+    check(G.eval("INBAG") == "" and G.eval("ALONE") == "", "guest: ...and never the worn one instead (%r, %r)" % (G.eval("INBAG"), G.eval("ALONE")))
+    check(G.eval("FULL") == "D:1", "guest: one that came with things in it goes back with them (%r)" % G.eval("FULL"))
+    check(G.eval("LATE") == "", "guest: ...but not once it was used for a while: its things are the player's by then (%r)" % G.eval("LATE"))
+    check(G.eval("PILLS") == "MINE:2", "guest: loose pills merged into a stack come off that stack as before (%r)" % G.eval("PILLS"))
+    check(G.eval("SURE") == "G:1", "guest: the host is sure: out of the worn pack as well (%r)" % G.eval("SURE"))
+    check(G.eval("SURE_WORN") == "", "guest: ...never the worn pack itself (%r)" % G.eval("SURE_WORN"))
+    check(G.eval("SURE_LATE") == "", "guest: ...nor one it has filled since (%r)" % G.eval("SURE_LATE"))
+    check(G.eval("SURE_STACK") == "many:2", "guest: ...or off the stack in the pack it went onto (%r)" % G.eval("SURE_STACK"))
+    check(G.eval("SURE_GUN") == "", "guest: ...nothing out of a gun (%r)" % G.eval("SURE_GUN"))
+
+
+def the_container_list_is_made_once_for_all_guests():
+    """Pre-release check 2026-12-29: each guest's copy of the module listed every container in the world for itself, all
+    of them in the same frames after a join."""
+    print("the_container_list_is_made_once_for_all_guests")
+    L = lua()
+    L.execute(FAKES + r"""
+        package.loaded["mirror.crumb"] = { at = function() end }
+        ME = obj({ K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 0 } end })
+        package.loaded["mirror.game"] = { player = function() return ME end, on_widgets_cleared = function() end, on_world_reset = function() end }
+        package.loaded["mirror.jig"] = {
+            generate = function() end, contents_of = function() return {} end, encode = function() return "" end,
+            uid_str = function(x) return x end, full_path = function(x) return x end, guid = function(x) return x end, flush_ui = function() end,
+        }
+        util = require("mirror.util")
+        util.ensure_hook = function() return true end
+        local CL = cls("BP_LootContainer_C")
+        StaticFindObject = function() return CL end
+        comps = {}
+        for i = 1, 400 do
+            local a = obj({ K2_GetActorLocation = function() return { X = i * 100, Y = 0, Z = 0 } end, GetClass = function() return CL end,
+                            IsA = function() return true end, IsActorBeingDestroyed = function() return false end })
+            comps[i] = obj({ GetOwner = function() return a end })
+        end
+        LISTED = 0
+        util.instances = function() LISTED = LISTED + 1; return comps, true end
+        -- each copy: its own ghost, and how many containers near it get their contents made ahead of time
+        COPIES, CLOCK = {}, 0
+        local real_os = os
+        for i = 1, 5 do
+            local c = { made = 0 }
+            local g = obj({})
+            local mods = {
+                ["mirror.ghost"] = setmetatable({ get = function() return g end, location = function() return { X = i * 5000, Y = 0, Z = 0 } end },
+                    { __index = function() return function() return nil end end }),
+                ["mirror.jig"] = setmetatable({ generate = function() c.made = c.made + 1 end }, { __index = package.loaded["mirror.jig"] }),
+            }
+            local env = setmetatable({ require = function(n) return mods[n] or require(n) end,
+                os = setmetatable({ clock = function() return CLOCK end }, { __index = real_os }) }, { __index = _G })
+            c.m = assert(loadfile(package.searchpath("mirror.loot", package.path), "t", env))("mirror.loot")
+            c.m.init({}, "host", { in_world = function() return true end })
+            COPIES[i] = c
+        end
+        function run(secs, from)
+            for _ = 1, secs * 10 do
+                CLOCK = CLOCK + 0.1
+                for i = from or 1, 5 do COPIES[i].m.tick(0.1) end
+            end
+        end
+        run(5)
+        FIRST = LISTED
+        run(20)
+        LEAST = 1e9
+        for _, c in ipairs(COPIES) do LEAST = math.min(LEAST, c.made) end
+        for _, c in ipairs(COPIES) do c.m.guest_arriving() end
+        run(5)
+        JOINED = LISTED
+        -- the guest whose copy kept the list leaves: another copy goes on with it
+        run(130, 2)
+        LATER = LISTED
+    """)
+    check(L.eval("FIRST") == 1, "five guests: the containers are listed once (%s)" % L.eval("FIRST"))
+    check(L.eval("LEAST") > 0, "...and every copy fills the ones near its own guest from it (least: %s)" % L.eval("LEAST"))
+    check(L.eval("JOINED") == 2, "all five joining at once: listed once more (%s)" % (L.eval("JOINED") - L.eval("FIRST")))
+    check(L.eval("LATER") == 3, "the copy that kept the list stops: another goes on with it (%s)" % (L.eval("LATER") - L.eval("JOINED")))
+
+
+def a_stopped_loot_copy_keeps_nothing():
+    """Pre-release check 2026-12-29: a guest who left stops their copy of the module, but its hooks went on filling its
+    lists with the host's takes and put-ins (objects of worlds long gone among them), all worked off in one frame
+    when the slot was used again."""
+    print("a_stopped_loot_copy_keeps_nothing")
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        PUMP.BP_JigMultiplayer = COMP
+        CONT = { { uid = "A", da = "/Game/X.DA_Pills", count = 1 } }
+        package.loaded["mirror.jig"].contents_of = function(c) return c == COMP and CONT or {} end
+        loot.tick(0.1)
+        LC = "/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C"
+        function w(x) return { get = function() return x end } end
+        SENT = {}
+        HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w("A")); loot.tick(0.1)
+        RUNS = #SENT
+        HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w("A"))
+        loot.stop()
+        for i = 1, 50 do
+            HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w("U" .. i))
+            HOOKS[LC .. ":JigMP_OnItemAdded"](w(PUMP), w("A"))
+        end
+        WAITING = loot._waiting_n()
+        SENT = {}
+        loot.init({}, "host", { in_world = function() return true end })
+        loot.tick(0.1)
+        AGAIN = #SENT
+        HOOKS[LC .. ":JigMP_OnItemRemoved"](w(PUMP), w("B")); loot.tick(0.1)
+        BACK = #SENT
+    """)
+    check(H.eval("RUNS") == 1, "a take is told while the copy runs (%s)" % H.eval("RUNS"))
+    check(H.eval("WAITING") == 0 and H.eval("AGAIN") == 0, "stopped: nothing piles up, nothing is sent on the next start (%s, %s)" % (H.eval("WAITING"), H.eval("AGAIN")))
+    check(H.eval("BACK") == 1, "started again: takes are told again (%s)" % H.eval("BACK"))
+
+
+def a_put_in_the_host_refused_goes_back_to_the_bag():
+    """Report 2026-12-28 21:24 (guest, 1.2.1): the host's fridge had no room for a canteen. It stayed in the guest's
+    copy only, that container took over no host list any more, and leaving the session lost the item."""
+    print("a_put_in_the_host_refused_goes_back_to_the_bag")
+    G = loot_guest()
+    G.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        CONT = { { uid = "G7", da = "/Game/X.DA_Pills", count = 1 }, { uid = "G8", da = "/Game/X.DA_Pills", count = 1 } }
+        COMP.MainJigContainers = { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        package.loaded["mirror.jig"].contents_of = function(c) if c == COMP then return CONT end return {} end
+        NOTES = {}
+        package.loaded["mirror.notify"].show = function(text, kind) NOTES[#NOTES + 1] = kind .. ": " .. text end
+        function w(x) return { get = function() return x end } end
+        function drop(uid) for i, it in ipairs(CONT) do if it.uid == uid then table.remove(CONT, i); return end end end
+        function removed(uid) HOOKS["/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C:JigMP_OnItemRemoved"](w(PUMP), w(uid)) end
+        -- the game's Ctrl+click: into the bag when it has room
+        ROOM, CLICKED = true, {}
+        package.loaded["mirror.padinv"] = { quick_take = function(slot)
+            CLICKED[#CLICKED + 1] = slot.uid
+            if ROOM then drop(slot.uid); removed(slot.uid) end
+        end }
+        OPEN = true
+        COMP.FindItemByUID = function(self, uid, out) if OPEN then out.Found = obj({ uid = uid }) end end
+        open(); loot.tick(0.1)
+        ID = SENT[1]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID .. " 0 one" }
+        loot.tick(0.1)
+        function refuse(uid) SENT, NOTES, APPLIED = {}, {}, 0
+            INBOX.loot = { "R " .. ID .. " " .. uid .. " /Game/X.DA_Pills 1" }
+            for i = 1, 12 do loot.tick(0.1) end
+            TOLD = 0
+            for _, p in ipairs(SENT) do if p:find(" " .. uid .. " ", 1, true) then TOLD = TOLD + 1 end end
+            INBOX.lootc = { "C " .. ID .. " 9 two" }; loot.tick(0.1)
+            return { CLICKED[#CLICKED] or "", #CONT, TOLD, APPLIED > 0 and LAST == "two" and 1 or 0, NOTES[1] or "", #NOTES }
+        end
+        BACK = refuse("G7")
+        ROOM = false
+        FULL = refuse("G8")
+        CLICKED, OPEN = {}, false
+        CLOSED = refuse("G8")
+        -- the player takes it out by hand; another one was back out before the host's answer came: nothing here to hold
+        drop("G8"); removed("G8"); loot.tick(0.1)
+        LAST = nil
+        GONE = refuse("G9")
+        -- refused, taken out, put in again (this time there is room), and only now the first answer comes
+        ROOM, OPEN, CLICKED = true, true, {}
+        local function added(uid) HOOKS["/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C:JigMP_OnItemAdded"](w(PUMP), w(uid)) end
+        util.find = function(da) return obj({ da = da }) end
+        package.loaded["mirror.jig"].subtree = function(c, uid) for _, it in ipairs(CONT) do if it.uid == uid then return { it } end end end
+        package.loaded["mirror.jig"].worth_sending = function() return false end
+        local function put() SENT = {}; CONT = { { uid = "G5", da = "/Game/X.DA_Pills", count = 1 } }; added("G5"); loot.tick(0.1); loot.tick(0.1)
+            for _, p in ipairs(SENT) do local s = p:match("^A %S+ G5 %S+ %S+ %S+ %S+ (%d+)"); if s then return s end end end
+        for i = 1, 20 do loot.tick(0.1) end
+        S1 = put()
+        drop("G5"); removed("G5"); loot.tick(0.1)
+        for i = 1, 20 do loot.tick(0.1) end
+        S2 = put()
+        NOTES, SENT = {}, {}
+        INBOX.loot = { "R " .. ID .. " G5 /Game/X.DA_Pills " .. tostring(S1) }
+        for i = 1, 12 do loot.tick(0.1) end
+        LATE = { #CLICKED, #CONT, #NOTES }
+        INBOX.loot = { "R " .. ID .. " G5 /Game/X.DA_Pills " .. tostring(S2) }
+        -- (the notice waits half a second: whether it is back in the bag shows only after the game's own move)
+        for i = 1, 3 do loot.tick(0.1) end
+        EARLY = #NOTES
+        for i = 1, 9 do loot.tick(0.1) end
+        NEWEST = { #CLICKED, #CONT, #NOTES }
+        -- a stack-up onto a stack of the host's refused: the whole stack isn't mine to pull out
+        CONT = { { uid = "S1", da = "/Game/X.DA_Pills", count = 9 } }
+        package.loaded["mirror.jig"].apply_contents = function() return 0, 0, 0, 0, { { uid = "S1", want = { uid = "HS1" } } } end
+        for i = 1, 30 do loot.tick(0.1) end
+        INBOX.lootc = { "C " .. ID .. " 99 three" }; loot.tick(0.1)
+        CLICKED, NOTES = {}, {}
+        INBOX.loot = { "R " .. ID .. " HS1 /Game/X.DA_Pills 999" }
+        for i = 1, 12 do loot.tick(0.1) end
+        STACK = { #CLICKED, #CONT, NOTES[1] or "" }
+    """)
+    check(G.eval("EARLY") == 0, "no notice before the game's own move had its time (%r)" % G.eval("EARLY"))
+    r = list(G.eval("STACK").values())
+    check(r[0] == 0 and r[1] == 1 and "Take it back out" in r[2], "a refused stack-up leaves the host's stack where it is, with the notice (%r)" % r)
+    check(G.eval("S1") is not None and G.eval("S2") is not None and int(G.eval("S2")) > int(G.eval("S1")),
+          "both puts went out with their own numbers (%r, %r)" % (G.eval("S1"), G.eval("S2")))
+    r = list(G.eval("LATE").values())
+    check(r == [0, 1, 0], "a late refusal of an earlier put leaves the item where it is now (%r)" % r)
+    r = list(G.eval("NEWEST").values())
+    check(r == [1, 0, 1], "a refusal of the newest put hands it back (%r)" % r)
+    r = list(G.eval("BACK").values())
+    check(r[0] == "G7" and r[1] == 1, "the refused item goes back by the game's own quick take (%r)" % r)
+    check(r[2] == 0 and r[3] == 1, "the host isn't told, and its lists are taken over again (%r)" % r)
+    check("back in your bag" in r[4] and r[5] == 1, "one notice says it's back in the bag (%r)" % r[4])
+    r = list(G.eval("FULL").values())
+    check(r[0] == "G8" and r[1] == 1 and r[3] == 0, "no room in the bag: it stays, and no host list removes it (%r)" % r)
+    check("Take it back out" in r[4] and r[5] == 1, "and the notice says to take it out (%r)" % r[4])
+    n = list(G.eval("CLOSED").values())
+    check(n[0] == "" and n[1] == 1 and n[3] == 0 and "Take it back out" in n[4], "the window closed by then: it stays, with the notice (%r)" % n)
+    n = list(G.eval("GONE").values())
+    check(n[3] == 1 and n[5] == 0, "taken back out before the answer came: that container isn't held, no notice (%r)" % n)
+    H = loot_guest()
+    H.execute(r"""
+        package.loaded["mirror.loot"] = nil
+        loot = require("mirror.loot")
+        loot.init({}, "host", { in_world = function() return true end })
+        PUMP.BP_JigMultiplayer = COMP
+        CONT = { { uid = "H1", da = "/Game/X.DA_Pills", count = 1 } }
+        COMP.MainJigContainers = { GetArrayNum = function() return 1 end, ForEach = function(self, f)
+            f(1, { get = function() return { ContainerItems_16_16E3D87B4C0AC5D6C9C861B96B5ABA8B = { ForEach = function(_, g)
+                for i, it in ipairs(CONT) do g(i, { get = function() return { UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = it.uid,
+                    ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { Count_8_DD79AF2A46126A338C8DCCB4616D91CD = it.count } } end }) end
+            end } } end }) end }
+        util.find = function() return obj({}) end
+        TAKEN, ADD = {}, nil
+        local J = package.loaded["mirror.jig"]
+        J.contents_of = function(c) if c == COMP then return CONT end return {} end
+        J.add_item = function() if ADD then CONT[#CONT + 1] = { uid = ADD, da = "/Game/X.DA_Pills", count = 1 } end return ADD, "no room" end
+        J.take = function(c, uid) TAKEN[#TAKEN + 1] = uid; return true end
+        local ID = "Container_FuelLoot_GasPump_C@10,0,0"
+        local function get(p) SENT = {}; INBOX.loot = { p }; loot.tick(0.1); return SENT[1] end
+        -- full here: refused; the guest took it back out before it heard
+        REFUSED = get("A " .. ID .. " G7 /Game/X.DA_Pills 1 0 0 6 -1:0:-1")
+        ANSWER = get(ID .. " G7 0 7 /Game/X.DA_Pills 1")
+        MINE = #TAKEN
+        -- put in again with room: it is here now, and a take of it is a take
+        ADD = "H7"
+        get("A " .. ID .. " G7 /Game/X.DA_Pills 1 0 0 8 -1:0:-1")
+        get(ID .. " G7 0 9 /Game/X.DA_Pills 1")
+        LATER = TAKEN[1]
+    """)
+    check((H.eval("REFUSED") or "").startswith("R "), "host: no room is answered with R (%r)" % H.eval("REFUSED"))
+    check(H.eval("ANSWER") is None and H.eval("MINE") == 0,
+          "host: its take, sent before the guest heard, neither takes the host's own nor is asked back (%r, %d)" % (H.eval("ANSWER"), H.eval("MINE")))
+    check(H.eval("LATER") == "H7", "host: put in again with room, a take of it counts (%r)" % H.eval("LATER"))
+
+
 def rounds_dropped_onto_a_magazine_in_a_container_reach_the_host():
     """Rounds dropped onto a magazine go through the game's capacity handler (ServerFunc_HandleMoveToCapacityContainer):
     it tops up the stack in the magazine or makes one there and lowers or removes the dropped stack, with no
@@ -5491,6 +6595,189 @@ def loot_open_shows_the_hosts_items_at_once():
     check(L.eval("REFRESHED") == 0 and L.eval("qs()") == 1, "no redraw afterwards and no second ask")
     L.execute("for i = 1, 25 do loot.tick(0.1) end")
     check(L.eval("qs()") == 2, "while the player stays near, it is asked again every 2 s (%d)" % L.eval("qs()"))
+
+
+def loot_a_guests_own_roll_is_never_shown():
+    # player reports 2026-12-26 20:49:41 and 2026-12-27 13:01:16, reproduced in two games 2026-12-29: a container that
+    # refilled on the guest's game showed that game's own roll until the host's list came. The host sat in its pause
+    # menu for 105 s, everything the guest took meanwhile was refused by the host and pulled out of its bag again.
+    print("loot_a_guests_own_roll_is_never_shown")
+    L = loot_guest()
+    L.execute(r"""
+        -- a container that holds things: n = uid, da = kind
+        local J = package.loaded["mirror.jig"]
+        COMP.items = {}
+        J.contents_of = function(c)
+            local o = {}
+            for i, x in ipairs(c.items) do o[i] = { uid = x.uid, da = x.da, count = 1, parent = x.parent, holder = x.holder } end
+            return o
+        end
+        J.is_empty = function(c) return #c.items == 0 end
+        J.take = function(c, uid)
+            for i = #c.items, 1, -1 do
+                if c.items[i].uid == uid or c.items[i].holder == uid then table.remove(c.items, i) end
+            end
+            return true
+        end
+        J.decode = function(s)
+            local o = {}
+            for u, d in s:gmatch("(%w+)=(%w+)") do o[#o + 1] = { uid = u, da = d, count = 1 } end
+            return o
+        end
+        MADE = 0
+        J.apply_contents = function(c, want)
+            local old, new, pairs_, added, kept = c.items, {}, {}, 0, 0
+            for _, w in ipairs(want) do
+                local hit
+                for i, h in ipairs(old) do if h.da == w.da then hit = table.remove(old, i); break end end
+                if hit then kept = kept + 1 else added, MADE = added + 1, MADE + 1; hit = { uid = "m" .. MADE, da = w.da } end
+                new[#new + 1] = hit
+                pairs_[#pairs_ + 1] = { want = w, uid = hit.uid }
+            end
+            local removed = #old
+            c.items = new
+            return kept, added, removed, 0, pairs_
+        end
+        STARTED = 0
+        J.set_starting = function() STARTED = STARTED + 1; return 1, 0 end
+        function has() local o = {}; for _, x in ipairs(COMP.items) do o[#o + 1] = x.da end; return table.concat(o, " ") end
+        function host(list) INBOX.lootc = { "C " .. ID .. " 99 " .. list }; loot.tick(0.1) end
+        function wait(s) for i = 1, math.floor(s * 10 + 0.5) do loot.tick(0.1) end end
+        INIT = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C:InitializeJigComponent"
+        -- the game's open: the roll is there when InitializeJigComponent returns, the window reads the items after it
+        function player_opens(roll)
+            for _, x in ipairs(roll or {}) do COMP.items[#COMP.items + 1] = x end
+            HOOKS[INIT]({ get = function() return COMP end })
+            SHOWN = has()
+            open()
+        end
+        VISIBLE = true
+        COMP.InventoryWidgetRef = obj({ IsVisible = function() return VISIBLE end })
+
+        player_opens({ { uid = "s1", da = "Saved" } })
+        FIRST = SHOWN
+        ID = SENT[1] and SENT[1]:match("^Q (%S+)$")
+        host("h1=Beans h2=Rope")
+        SYNCED = has()
+        wait(10)
+        -- opened again without a refill: what is there is the host's, it stays on screen
+        player_opens()
+        AGAIN = SHOWN
+        host("h1=Beans h2=Rope")
+        wait(10)
+        -- refilled on this game only (its own timer): cleared, and rolled at the next open
+        COMP.items = {}
+        SENT = {}
+        player_opens({ { uid = "o1", da = "Ammo" }, { uid = "o2", da = "Rifle" }, { uid = "o3", da = "Scope", parent = 2, holder = "o2" } })
+        ROLLED, ASKED = SHOWN, qs()
+    """)
+    check(L.eval("FIRST") == "" and L.eval("SYNCED") == "Beans Rope", "first open: empty until the host's list, then the host's items (%s)" % L.eval("SYNCED"))
+    check(L.eval("AGAIN") == "Beans Rope", "opened again: the host's items stay on screen while it asks (%s)" % L.eval("AGAIN"))
+    check(L.eval("ROLLED") == "", "this game's own roll after its own refill isn't shown, nothing of it can be taken (%s)" % L.eval("ROLLED"))
+    check(L.eval("ASKED") == 1, "the host is asked for the contents (%d)" % L.eval("ASKED"))
+    L.execute("""
+        R0 = REFRESHED; wait(20); LATE0 = has(); host("h7=Pills"); LATE, R1 = has(), REFRESHED - R0
+        -- the same with the window closed while waiting: not opened again by itself
+        wait(10); COMP.items = {}; player_opens({ { uid = "o4", da = "Ammo" } }); VISIBLE = false
+        R0 = REFRESHED; wait(20); host("h8=Water"); CLOSED, R2 = has(), REFRESHED - R0; VISIBLE = true
+    """)
+    check(L.eval("LATE0") == "" and L.eval("LATE") == "Pills", "the host's list 20 s later (it sat in its menu) fills it (%s)" % L.eval("LATE"))
+    check(L.eval("R1") == 1, "...and redraws the window that waited for it (%d)" % L.eval("R1"))
+    check(L.eval("CLOSED") == "Water" and L.eval("R2") == 0, "a window closed meanwhile isn't opened again (%d)" % L.eval("R2"))
+    # what the player put there, or the host had no room for, is no roll
+    L.execute(r"""
+        PUMP.BP_JigMultiplayer = COMP
+        wait(10)
+        COMP.items[#COMP.items + 1] = { uid = "p1", da = "MyKnife" }
+        HOOKS["/Game/Inventory/Containers/BP_LootContainer.BP_LootContainer_C:JigMP_OnItemAdded"](
+            { get = function() return PUMP end }, { get = function() return "p1" end })
+        player_opens({ { uid = "o5", da = "Ammo" } })
+        PUT_SHOWN = SHOWN
+        wait(10)
+        INBOX.loot = { "R " .. ID .. " p1 MyKnife 99" }
+        loot.tick(0.1)
+        player_opens({ { uid = "o6", da = "Ammo" } })
+        HELD_SHOWN = SHOWN
+    """)
+    check(L.eval("PUT_SHOWN") == "Water MyKnife", "an item just put in stays, the roll beside it goes (%s)" % L.eval("PUT_SHOWN"))
+    check("MyKnife" in L.eval("HELD_SHOWN"), "an item the host had no room for stays (%s)" % L.eval("HELD_SHOWN"))
+    # a container the game never rolls (a buildable, a station): what it holds is never taken for a roll
+    L2 = loot_guest()
+    L2.execute(r"""
+        local J = package.loaded["mirror.jig"]
+        TAKEN = 0
+        J.contents_of = function() return { { uid = "c1", da = "Cooked", count = 1 } } end
+        J.take = function() TAKEN = TAKEN + 1; return true end
+        open(); ID = SENT[1]:match("^Q (%S+)$")
+        INBOX.lootc = { "C " .. ID .. " 0 one" }; loot.tick(0.1)
+        for i = 1, 100 do loot.tick(0.1) end
+        J.contents_of = function() return { { uid = "c2", da = "Cooked", count = 1 } } end
+        PUMP.IsA = function(_, c) return c == BUILD end
+        loot._rolls_cls = {}
+        TAKEN = 0
+        open()
+    """)
+    check(L2.eval("TAKEN") == 0, "a station's own product is left alone (%d taken)" % L2.eval("TAKEN"))
+
+
+def the_host_answers_for_containers_in_its_menu():
+    # the same reports: the pause menu stops the player's tick, so the host answered no container message for minutes
+    print("the_host_answers_for_containers_in_its_menu")
+    L = lua()
+    L.execute('''
+        CLOCK = 0; os.clock = function() return CLOCK end
+        package.loaded["mirror.link"] = { put_blob = function() end, get_blob = function() end,
+            reset_blob = function() end, peer_game_gone = function() return false end }
+        away = require("mirror.away")
+        RAN, DTS = {}, {}
+        SYS = { { "link", function(dt) RAN[#RAN + 1] = "link"; DTS[#DTS + 1] = dt end },
+                { "bad", function() RAN[#RAN + 1] = "bad"; error("x") end },
+                { "loot", function() RAN[#RAN + 1] = "loot" end } }
+        function serve(t, can) CLOCK = t; RAN, DTS = {}, {}; OK = away.serve(can, SYS); return table.concat(RAN, " ") end
+    ''')
+    check(L.eval('serve(1, true)') == "" and L.eval("OK") is False, "before the first tick: nothing")
+    L.execute('CLOCK = 5; away.tick()')
+    check(L.eval('serve(6, true)') == "" and L.eval("OK") is False, "the game ticks: left to the tick, never run twice")
+    check(L.eval('serve(8, false)') == "" and L.eval("OK") is False, "no tick but a load, a leave or no player: nothing")
+    check(L.eval('serve(8, true)') == "link bad loot" and L.eval("OK") is True, "in the menu: every system runs, one that fails stops none")
+    check(abs(L.eval('(function() serve(8.1, true); return DTS[1] end)()') - 0.1) < 1e-6, "their time step is the time since the last run")
+    check(L.eval('(function() serve(60, true); return DTS[1] end)()') == 1.0, "...at most 1 s after a freeze")
+    L.execute('CLOCK = 61; away.tick()')
+    check(L.eval('serve(61.1, true)') == "" and L.eval("OK") is False, "back in the game: over")
+    src = open(os.path.join(SCRIPTS, "mirror", "phase1.lua"), encoding="utf-8").read()
+    serve = src[src.index("function phase1.serve_menu"):]
+    serve = serve[:serve.index("\nend\n")]
+    # the function itself, over stand-ins (a host's session.where() is "host" whatever happens, a load included)
+    L.execute('''
+        PLAYER, LOADING = {}, false
+        local src = ...
+        phase1 = {}
+        SERVE = load([[
+            local started, role, mate, peer_where, MENU_SYSTEMS, busy_where = ...
+            local util = { valid = function(o) return o ~= nil end }
+            local game = { player = function() return PLAYER end }
+            local session = { where = function() return "host" end, loading = function() return false end }   -- (a guest's copy)
+            local peers = { main = function(n) return n == "mirror.session" and { loading = function() return LOADING end } end }
+            local away = { serve = function(can) return can end }
+        ]] .. src .. "\\nend\\nreturn phase1.serve_menu()")
+        BUSY = function(w) return w == "loading" or w == "arriving" or w == "leaving" end
+    ''', serve)
+    run = lambda *a: L.eval("function(...) return SERVE(...) end")(*a, L.table(), L.eval("BUSY"))
+    check(run(True, "host", False, "joined") is True, "a host with a guest in its world is served for")
+    check(not any(run(*a) for a in ((False, "host", False, "joined"), (True, "guest", False, "joined"),
+                                    (True, "host", True, "joined"), (True, "host", False, "own"), (True, "host", False, None))),
+          "nobody else: not started, a guest, another guest's link, a guest not in the world")
+    L.execute("LOADING = true")
+    check(run(True, "host", False, "joined") is False, "a save loaded from the menu: nothing runs into the load")
+    L.execute("LOADING, PLAYER = false, nil")
+    check(run(True, "host", False, "joined") is False, "no player: nothing")
+    body = src[src.index("local MENU_SYSTEMS"):]
+    body = body[:body.index("\n}")]
+    check(body.index("link.tick") < body.index("loot.tick") < body.index("looted.tick") < body.index("corpses.tick"),
+          "link first, then containers, searched marks and bodies")
+    watch = src[src.index("local function watch_menu"):]
+    watch = watch[:watch.index("\nend\n")]
+    check('peers.each("mirror.phase1"' in watch and "serve_menu()" in watch, "every guest's copy is served")
 
 
 def bags_are_never_consumed_and_twin_grids_are_counted():
@@ -6281,7 +7568,7 @@ def vehicle_claims_keep_other_players_out_of_a_locked_car():
                     my_car = function() return nil end, peer_drives = function(c) return IN[c.KEY] == true end,
                     rides_in = function() return nil end }
             package.loaded["mirror.vehicles"] = VEH
-            package.loaded["mirror.peers"] = { each = function(_, fn) fn(VEH) end }
+            package.loaded["mirror.peers"] = { each = function(_, fn) fn(VEH) end, shared = function(_, init) return init or {} end }
             FindAllOf = function(c) local out = {}
                 for _, a in pairs(CARS) do if a:GetClass():GetFName():ToString() == c then out[#out + 1] = a end end
                 return out end
@@ -7834,8 +9121,13 @@ def throws_and_mines_reach_the_other_game():
             send = function(self, m) SENT[#SENT + 1] = "builds:" .. m end }
         StaticFindObject = function() return obj({}) end
         util = require("mirror.util")
-        HOOKS = {}
-        util.ensure_hook = function(path, fn) HOOKS[path:match("([%w_]+:[%w_]+)$")] = fn; return true end
+        HOOKS, ALL_HOOKS = {}, {}
+        util.ensure_hook = function(path, fn)
+            ALL_HOOKS[path:match("([^%.]+:.+)$")] = fn
+            local k = path:match("([%w_]+:[%w_]+)$")   -- (nil: a name with spaces)
+            if k then HOOKS[k] = fn end
+            return true
+        end
         BOOMS = 0
         util.cdo = function() return { SpawnEmitterAtLocation = function() BOOMS = BOOMS + 1 end, PlaySoundAtLocation = function() end } end
         function actor(cname, x)
@@ -7921,6 +9213,46 @@ def throws_and_mines_reach_the_other_game():
           "a barrel blown up here is told by its place (%s)" % sent)
     check(L.eval('BLOWN') == 1 and not L.eval('FAR_BLOWN'), "the other player's barrel blows up the one standing there, once")
     check(len(sent) == 1, "...and that isn't told back (%s)" % sent)
+    # land mines, turrets and cameras the same way (user 2026-12-29: all places the same for all players)
+    for code, cname, fn in (("M", "BP_Landmine_C", "Event_Explode"), ("T", "BP_BanditTurret_AI_C", "Turret Destroyed Effect"),
+                            ("G", "BP_SurvivorTurret_AI_C", "Turret Destroyed Effect"), ("C", "BP_SecurityCamera_AI_C", "Turret Destroyed Effect")):
+        L.execute(r"""
+            CODE, CNAME, FN = ...
+            SENT, WENT = {}, 0
+            KHOOK = ALL_HOOKS[CNAME .. ":" .. FN]
+            local mine_one = actor(CNAME, 500)
+            util.instances = function(c) if c == CNAME then return { mine_one }, true end return {}, true end
+            local rolled = package.loaded["mirror.rolled"]
+            if rolled then rolled.init({}, "host", nil); rolled.forget(); for i = 1, 60 do rolled.tick(0.5) end end
+            -- (a hook on a Blueprint function runs after it: a mine and a camera are gone by then, at 0,0,0 - kit 2026-12-29)
+            if CODE == "M" or CODE == "C" then mine_one.dead = true end
+            if KHOOK then KHOOK(P(mine_one)) end
+            -- (it stands for 0.2 s after its blast, and the news of it can come twice: from the player and by the host)
+            local one = actor(CNAME, 805)
+            one[FN] = function(self) WENT = WENT + 1; KHOOK(P(self)) end
+            util.instances = function(c) if c == CNAME then return { one }, true end return {}, true end
+            INBOX.throws = { CODE .. " 800 0 0" }; throwables.tick(0.1)
+            INBOX.throws = { CODE .. " 800 0 0" }; throwables.tick(0.1)
+        """, code, cname, fn)
+        sent = list(L.eval('SENT').values())
+        check(sent == ["throws:%s 500 0 0" % code] and L.eval('WENT') == 1,
+              "a %s blown up here is told, the other's goes up once and isn't told back (%s, %s)" % (cname, sent, L.eval('WENT')))
+    # the zombie boss's rock: only the host's boss throws one (its Launch), the guests' games had none
+    L.execute(r"""
+        SENT, ROCKS = {}, {}
+        RHOOK = ALL_HOOKS["BP_ZombieBossRock_C:Launch"]
+        if RHOOK then RHOOK(P(actor("BP_ZombieBossRock_C", 700)), P({ X = 700, Y = 0, Z = 0 }), P({ X = 2500.4, Y = -30, Z = 60 })) end
+        TOLD = SENT[1]
+        PLAYER.K2_GetActorLocation = function() return { X = 10, Y = 0, Z = 0 } end   -- (0,0,0 reads as "nowhere")
+        WORLD = { SpawnActor = function(_, _, loc)
+            local a = actor("BP_ZombieBossRock_C", loc.X)
+            a.Launch = function(self, from, to) self.from, self.to = from, to; RHOOK(P(self), P(from), P(to)) end
+            ROCKS[#ROCKS + 1] = a; return a end }
+        INBOX.throws = { "K 700 0 0 2500 -30 60", "K 9000000 0 0 1 2 3" }; throwables.tick(0.1)
+    """)
+    check(L.eval('TOLD') == "throws:K 700 0 0 2500 -30 60", "a rock the boss throws is told, from where and to where (%s)" % L.eval('TOLD'))
+    check(L.eval('#ROCKS') == 1 and L.eval('ROCKS[1].to.X') == 2500 and L.eval('ROCKS[1].from.X') == 700 and L.eval('#SENT') == 1,
+          "the host's rock is thrown here the same way, one far off isn't, and nothing is told back (%s, %s)" % (L.eval('#ROCKS'), L.eval('#SENT')))
     # the other player in another world (its own, loading, not joined yet): no blast goes there or comes from there
     L.execute(r"""
         TOGETHER, SENT, BLOWN = false, {}, 0
@@ -8603,6 +9935,28 @@ def horde_rewards_reach_the_other_game():
     check(len(set(uids)) == 2 and "0_0_0_0" not in uids, "each reward without a UID gets its own")
     L.execute('SENT = {}; drops.tick(0.6)')
     check(len([m for m in L.eval('SENT').values() if m.startswith("drops:D ")]) == 0, "rewards are sent once")
+    # a guest who left: their copy has no tick any more, its hooks go on (pre-release check 2026-12-29)
+    L.execute(r"""
+        SENT = {}
+        for i = 1, 40 do
+            util.new_frame()
+            local _, c = pickup(1000 + i * 10, "DA_World")
+            HOOKS["BP_JigPickupComponent_C:ReceiveBeginPlay"](P(c))
+            HOOKS["BP_JigComponent_C:SetPickupContainerData"](P(c))
+        end
+        util.new_frame()
+        local _, c = pickup(30, "DA_Shells")
+        HOOKS["BP_JigPickupComponent_C:ReceiveBeginPlay"](P(c))
+        HOOKS["Buildable_HordeBeacon_C:SpawnRewards"](P(obj({})))
+        util.new_frame()
+        HOOKS["BP_JigComponent_C:HandleServerDropRequest"](P(obj({})), P({ A = 0, B = 0, C = 0, D = 0 }))
+        util.new_frame()
+        drops.tick(0.6)
+        util.new_frame()
+        drops.tick(0.6)
+    """)
+    sent = [m for m in L.eval('SENT').values() if m.startswith("drops:D ")]
+    check(len(sent) == 1 and "DA_Shells" in sent[0], "nothing that appeared in the world while the copy stood still is sent as a reward or a drop (%d sent)" % len(sent))
 
 
 def loose_magazine_rounds_reach_the_picker():
@@ -10147,9 +11501,10 @@ CORPSE_FAKES = FAKES + r"""
     util = require("mirror.util")
     HOOKS = {}
     util.ensure_hook = function(path, fn) HOOKS[path] = HOOKS[path] or {}; HOOKS[path][fn] = true; return true end
-    function fire_removed(z, da, n)
+    function fire_removed(z, da, n, uid)
         for fn in pairs(HOOKS[MASTER .. ":JigMP_OnMainContainerItemRemoved"] or {}) do
             fn({ get = function() return z end }, nil, nil, nil, { get = function() return {
+                UniqueServerID_37_C49AE0DA449ACAE3BE4633A263303B68 = uid,
                 ItemInfo_25_937A083B4BD3D9B590E0A69C76A4F6F7 = { ItemID_28_01CA27D84AF7D1014D9E2E83894C1848 = da,
                                                                   Count_8_DD79AF2A46126A338C8DCCB4616D91CD = n } } end })
         end
@@ -10180,7 +11535,7 @@ CORPSE_FAKES = FAKES + r"""
             for _, w in ipairs(items) do UIDS = UIDS + 1; STOCK[#STOCK + 1] = { uid = "g" .. UIDS, da = w.da, count = w.count } end
             return #items, 0, 0, 0
         end,
-        set_starting = function() return 0, 0 end,
+        set_starting = function() return 0, 0 end, in_slots = function() return {} end,
         count_of_item = function(comp, da) return count(da) end,
         reduce_item = function(comp, da, left)
             local take, n = count(da) - left, 0
@@ -10406,8 +11761,9 @@ def a_corpse_put_in_is_sent_again_after_the_item_left_and_marks_dont_pile_up():
     check(0 <= G.eval("MARKS") <= 2, "300 items in and out leave no pile of marks (%d)" % G.eval("MARKS"))
 
 
-def corpse_looted_at_the_same_moment_keeps_one_copy():
-    print("corpse_looted_at_the_same_moment_keeps_one_copy")
+def looted_at_once(inv, raced=True):
+    """Host and guest loot a body's 3 ammo before hearing of each other (raced=False: the host's body just has none);
+    `inv` is what the guest carries then. What it gave back."""
     H = lua()
     H.execute(CORPSE_FAKES + r"""
         STOCK = { { uid = "h1", da = AMMO, count = 3 } }
@@ -10428,6 +11784,7 @@ def corpse_looted_at_the_same_moment_keeps_one_copy():
         local jg = package.loaded["mirror.jig"]
         local inner = jg.contents_of
         jg.contents_of = function(c) if c == PCI then return INV end return inner(c) end
+        jg.is_bag = function(da) return da:find("Backpack", 1, true) ~= nil end
         GAVE = {}
         jg.take = function(c, uid, n, total) GAVE[#GAVE + 1] = uid .. ":" .. n; return c == PCI end
         function tick() T = T + 0.3; if DEAD then ZF._copy.dead_at = ZF._copy.dead_at or T end; corpses.tick(0.3) end
@@ -10447,11 +11804,110 @@ def corpse_looted_at_the_same_moment_keeps_one_copy():
     step(6)
     check(G.eval("count(AMMO)") == 3, "the guest's corpse holds the host's 3 ammo")
     # both loot all 3 before hearing of the other's take
-    H.execute("STOCK[1].count = 0; fire_removed(TR, AMMO, 3)")
-    G.execute('STOCK[1].count = 0; INV = { { uid = "p9", da = AMMO, count = 3 } }; fire_removed(TR, AMMO, 3)')
+    H.execute("STOCK[1].count = 0; %s" % ("fire_removed(TR, AMMO, 3)" if raced else ""))
+    G.execute('STOCK[1].count = 0; INV = { %s }; fire_removed(TR, AMMO, 3, "p9")' % inv)
     step(4)
-    check(G.eval("GAVE[1]") == "p9:3", "the host had none left: the guest gives its 3 back (%s)" % G.eval("GAVE[1]"))
-    check(G.eval("#GAVE") == 1, "...once")
+    return " ".join(G.eval("GAVE").values())
+
+
+def corpse_looted_at_the_same_moment_keeps_one_copy():
+    print("corpse_looted_at_the_same_moment_keeps_one_copy")
+    got = looted_at_once('{ uid = "p9", da = AMMO, count = 3 }')
+    check(got == "p9:3", "the host had none left: the guest gives its 3 back, once (%s)" % got)
+    # Into the worn pack, where most takes go: it stayed there, twice in the world (kit 2026-12-29).
+    pack = '{ uid = "PACK", da = "/Game/X.DA_Backpack", count = 1 }, '
+    got = looted_at_once(pack + '{ uid = "p9", da = AMMO, count = 3, parent = 1 }')
+    check(got == "p9:3", "out of the worn pack too, and not the pack (%r)" % got)
+    got = looted_at_once(pack + '{ uid = "OLD", da = AMMO, count = 8, parent = 1 }')
+    check(got == "OLD:3", "stacked onto what was in the pack: that many come off the stack (%r)" % got)
+    got = looted_at_once(pack + '{ uid = "OLD", da = AMMO, count = 2, parent = 1 }')
+    check(got == "", "a smaller stack isn't what it went onto and stays (%r)" % got)
+    got = looted_at_once('{ uid = "RIFLE", da = "/Game/X.DA_Rifle", count = 1 }, { uid = "p9", da = AMMO, count = 3, parent = 1 }')
+    check(got == "", "nothing is pulled out of a gun (%r)" % got)
+    # The host's body never had it and nobody took it: the refusal may be wrong, a bag is left alone (DBG-20261229-005)
+    got = looted_at_once(pack + '{ uid = "p9", da = AMMO, count = 3, parent = 1 }', raced=False)
+    check(got == "", "nobody seen taking it: what is in the pack stays (%r)" % got)
+
+
+def the_hosts_looting_reaches_a_guest_when_the_first_guest_has_no_such_body():
+    """DBG-20261229-005 (report C62DCAHE, 3 players): the first guest left, and from then on nothing the host took
+    from a body reached the second one. Only the main copy listens to the host's looting, and it dropped a body its
+    own guest had no number for. The second guest saw the items, took them and was refused, one after another."""
+    print("the_hosts_looting_reaches_a_guest_when_the_first_guest_has_no_such_body")
+    H = lua()
+    H.execute(CORPSE_FAKES + r"""
+        STOCK = { { uid = "h1", da = AMMO, count = 5 }, { uid = "h2", da = GUN, count = 1 } }
+        local J = package.loaded["mirror.jig"]
+        J.add_item = function(c, da, n) UIDS = UIDS + 1; STOCK[#STOCK + 1] = { uid = "a" .. UIDS, da = da, count = n }; return "a" .. UIDS end
+        Z1 = zfake(7)                      -- the first guest's numbers: gone while GONE
+        GONE = true
+        local hz, hid = Z1.host_zombies, Z1.host_id_of
+        Z1.host_zombies = function() return GONE and {} or hz() end
+        Z1.host_id_of = function(z) return not GONE and hid(z) or nil end
+        Z1.copy_id_of = function() return nil end   -- (a host has no copies)
+        main = require("mirror.corpses")
+        main.init({}, ROLE, Z1, SESSION)
+        c2, out2, in2 = load_copy(zfake(3))
+        ALL = { main, c2 }
+        READS = 0
+        local co = J.contents_of
+        J.contents_of = function(c) READS = READS + 1; return co(c) end
+        function tick() T = T + 0.3; main.tick(0.3); c2.tick(0.3) end
+        function fire(path, z, ...) for fn in pairs(HOOKS[MASTER .. ":" .. path] or {}) do fn({ get = function() return z end }, ...) end end
+        function put(uid, da, n) STOCK[#STOCK + 1] = { uid = uid, da = da, count = n, dx = 0, dy = 0 }
+            fire("JigMP_OnItemAdded", TR, { get = function() return uid end }) end
+    """, "host")
+    G = lua()
+    G.execute(CORPSE_FAKES + r"""
+        STOCK = {}
+        package.loaded["mirror.jig"].add_item = function(c, da, n)
+            UIDS = UIDS + 1; STOCK[#STOCK + 1] = { uid = "a" .. UIDS, da = da, count = n }; return "a" .. UIDS end
+        ZF = zfake(3)
+        corpses = require("mirror.corpses")
+        corpses.init({}, "guest", ZF, SESSION)
+        function tick() T = T + 0.3; if DEAD then ZF._copy.dead_at = ZF._copy.dead_at or T end; corpses.tick(0.3) end
+    """, "guest", 3)
+
+    def step(n=1):
+        for _ in range(n):
+            H.execute("tick()")
+            for k, v in list(H.eval("out2").items()): G.eval("blobs_in")[k] = v
+            G.execute("tick()")
+            for k, v in list(G.eval("blobs_out").items()): H.eval("in2")[k] = v
+
+    step(4)
+    H.execute("DEAD = true"); G.execute("DEAD = true")
+    step(20)   # (past the 4 s re-check: from here on only the messages change the guest's body)
+    check(G.eval("count(AMMO)") == 5 and G.eval("count(GUN)") == 1, "the second guest's body holds the host's loot")
+    H.execute("STOCK[2].count = 0; fire_removed(TR, GUN)")
+    step(2)
+    check(G.eval("count(GUN)") == 0, "what the host takes leaves the second guest's body too (%d left)" % G.eval("count(GUN)"))
+    H.execute("STOCK[1].count = 2; TOLD = main.stack_take(TR, AMMO)")
+    step(2)
+    check(H.eval("TOLD") is True and G.eval("count(AMMO)") == 2,
+          "ammo the host stacked onto its own leaves it too (%d left)" % G.eval("count(AMMO)"))
+    MED = "count('/Game/Items/Med.Med')"
+    H.execute("put('p1', '/Game/Items/Med.Med', 1)")
+    step(2)
+    check(G.eval(MED) == 1, "what the host puts into the body is there for the second guest (%d)" % G.eval(MED))
+    H.execute("fire('JigMP_OnItemAdded', TR, { get = function() return 'p1' end })")   # a move inside the body
+    step(2)
+    check(G.eval(MED) == 1, "...once (%d)" % G.eval(MED))
+    main_out = H.eval("blobs_out.zloot") or ""
+    check("T " not in main_out and "A " not in main_out, "nothing goes to the first guest's link, which has no such body")
+    # A body no guest has: the host's looting costs nothing and tells nobody.
+    H.execute("local n = READS; OTHER = obj({ BP_JigMultiplayer = obj({}) }); WAS = out2.zloot; TOLD2 = main.stack_take(OTHER, AMMO)"
+              "; fire('JigMP_OnItemAdded', OTHER, { get = function() return 'p1' end }); main.tick(0); c2.tick(0); COST = READS - n")
+    check(H.eval("TOLD2") is False and H.eval("COST") == 0 and H.eval("out2.zloot == WAS"),
+          "a body no guest has is neither read nor told (%s reads)" % H.eval("COST"))
+    # The first guest is back: each guest hears a take once.
+    H.execute("GONE = false")
+    step(6)
+    before = H.eval("out2.zloot").count("T 3 ")
+    H.execute("STOCK[1].count = 1; fire_removed(TR, AMMO)")
+    step(2)
+    check(H.eval("blobs_out.zloot").count("T 7 ") == 1 and H.eval("out2.zloot").count("T 3 ") - before == 1,
+          "with both guests there each link gets the take once")
 
 
 def corpse_partial_takes_at_the_same_moment_keep_the_total():
@@ -10460,7 +11916,7 @@ def corpse_partial_takes_at_the_same_moment_keep_the_total():
     print("corpse_partial_takes_at_the_same_moment_keep_the_total")
     H = lua()
     H.execute(CORPSE_FAKES + r"""
-        STOCK = { { uid = "h1", da = AMMO, count = 5 } }
+        STOCK = { { uid = "h1", da = AMMO, count = 5 }, { uid = "h2", da = GUN, count = 1 }, { uid = "h3", da = GUN .. 2, count = 1 } }
         main = require("mirror.corpses")
         main.init({}, ROLE, zfake(7), SESSION)
         ALL = { main }
@@ -10478,6 +11934,7 @@ def corpse_partial_takes_at_the_same_moment_keep_the_total():
         local jg = package.loaded["mirror.jig"]
         local inner = jg.contents_of
         jg.contents_of = function(c) if c == PCI then return INV end return inner(c) end
+        jg.is_bag = function(da) return da:find("Backpack", 1, true) ~= nil end
         GAVE = {}
         jg.take = function(c, uid, n, total) GAVE[#GAVE + 1] = uid .. ":" .. n; return c == PCI end
         function tick() T = T + 0.3; if DEAD then ZF._copy.dead_at = ZF._copy.dead_at or T end; corpses.tick(0.3) end
@@ -10501,6 +11958,21 @@ def corpse_partial_takes_at_the_same_moment_keep_the_total():
     step(4)
     check(H.eval("count(AMMO)") == 2, "host: 5 - 1 - 2 leaves 2 on the body (%d)" % H.eval("count(AMMO)"))
     check(G.eval("#GAVE") == 0, "the host had enough: the guest gives nothing back (%d)" % G.eval("#GAVE"))
+    # both take the one gun of the body, and the guest has one of its own in hand (pre-release check 2026-12-29: that
+    # one went, with its magazine)
+    G.execute('package.loaded["mirror.jig"].in_slots = function() return { OWN = true } end')
+
+    def both_take(gun, uid, inv):
+        take = 'for _, w in ipairs(STOCK) do if w.da == %s then w.count = 0 end end; fire_removed(TR, %s, 1, "%s")'
+        H.execute(take % (gun, gun, "h"))
+        G.execute("GAVE = {}; INV = { { uid = 'OWN', da = %s, count = 1 }, { uid = 'm', da = AMMO, count = 1, parent = 1 }, %s }; " % (gun, inv)
+                  + take % (gun, gun, uid))
+        step(4)
+        return " ".join(G.eval("GAVE").values())
+    got = both_take("GUN", "NEW", "{ uid = 'NEW', da = GUN, count = 1 }")
+    check(got == "NEW:1", "the guest gives back the gun it took, not its own (%r)" % got)
+    got = both_take("(GUN .. 2)", "NEW2", "{ uid = 'PACK', da = '/Game/X.DA_Backpack', count = 1 }, { uid = 'NEW2', da = GUN .. 2, count = 1, parent = 3 }")
+    check(got == "NEW2:1", "in the pack by then: out of it, and its own stays (%r)" % got)
 
 
 def link_reads_only_blobs_the_index_says_changed():
@@ -12832,6 +14304,52 @@ def searched_containers_show_looted_for_everyone():
         check(L.eval('LAST_S') > 0 and L.eval('LAST_R') == 0,
               "%s: a container searched again before its refill went out: only the search is sent" % role)
 
+    # kit 2026-12-29: a container the guest's game refilled was searchable again at the host and empty for both players
+    # (4 of 4). The next open rolls new loot only after ProcessRefillContainer has cleared the inventory (it runs
+    # Bind_Refill itself); Bind_Refill alone leaves the emptied one as it is. The host's copy decides what is in it.
+    for role in ("host", "guest"):
+        L = setup(role)
+        L.execute(r"""
+            ITEMS = require("mirror.fields").ITEMS
+            local function tarr(l) return { GetArrayNum = function() return #l end, ForEach = function(_, fn)
+                for i, v in ipairs(l) do fn(i, { get = function() return v end }) end end } end
+            -- n: items in its only slot list; false: none rolled yet; "bad": the game's list can't be read
+            function store(x, n, refills)
+                local a = box("BP_LootContainer_Tin_C", x); a.ContainerLooted, a.bound = true, 0
+                a.Bind_Refill = function() a.bound = a.bound + 1; a.ContainerLooted = false end
+                local slot = {}
+                if n == "bad" then setmetatable(slot, { __index = function() error("unreadable") end })
+                else local l = {}; for i = 1, n or 0 do l[i] = {} end; slot[ITEMS] = tarr(l) end
+                local c = obj({}); c.cleared, c.MainJigContainers = 0, tarr(n == false and {} or { slot })
+                c.ProcessRefillContainer = function()
+                    if refills == false then return end      -- (storage, or refills off: the game's does nothing)
+                    a:Bind_Refill(); c.cleared = c.cleared + 1; c.MainJigContainers = tarr({})
+                end
+                a.BP_JigMultiplayer = c
+                return a
+            end
+            E, F, B, S = store(1000, 0), store(2000, 3), store(3000, "bad"), store(4000, 0, false)
+            U = store(5000, 0); U.ContainerLooted = false
+            N = box("BP_LootContainer_Tin_C", 6000); N.ContainerLooted = true
+            N.Bind_Refill = function() N.ContainerLooted = false end
+            N0 = #SENT
+            INBOX = {}
+            for i = 1, 6 do INBOX[i] = "R BP_LootContainer_Tin_C@" .. i .. "00,0,0" end
+            run(0.5)
+            function st(a) return a.BP_JigMultiplayer.cleared .. " " .. tostring(a.ContainerLooted) end
+        """)
+        if role == "host":
+            check(L.eval('st(E)') == "1 false", "host: an empty container the guest's game refilled is cleared for a new roll (%s)" % L.eval('st(E)'))
+        else:
+            check(L.eval('st(E)') == "0 false", "guest: only searchable again, the host's list fills it (%s)" % L.eval('st(E)'))
+        check(L.eval('st(F)') == "0 false", "%s: ...one with items in it keeps them (%s)" % (role, L.eval('st(F)')))
+        check(L.eval('st(B)') == "0 false", "%s: ...and so does one that can't be read (%s)" % (role, L.eval('st(B)')))
+        check(L.eval('st(S)') == "0 false" and L.eval('S.bound') == 1,
+              "%s: ...where the game refills nothing it is searchable as before (%s)" % (role, L.eval('st(S)')))
+        check(L.eval('st(U)') == "0 false" and L.eval('U.bound') == 0, "%s: ...an unsearched one is left alone" % role)
+        check(L.eval('N.ContainerLooted') is False, "%s: ...one without an inventory is searchable" % role)
+        check(L.eval('E.bound') == 1 and L.eval('#SENT') == L.eval('N0'), "%s: ...refilled once, never sent back" % role)
+
     # a guest at home (not in the host's world) neither sends nor takes
     L = setup("guest", False)
     L.execute(r"""
@@ -12846,6 +14364,222 @@ def searched_containers_show_looted_for_everyone():
     L = setup("host")
     L.execute('looted.relay_send("S A_C@1,0,0"); looted.relay_send("S A_C@1,0,0")')
     check(L.eval('#SENT') == 1, "host: a relayed container is sent to this guest once")
+
+    # item loss, kit 2026-12-29: the container option "mark for storage" (MarkedAsStorageContainer) keeps the game's
+    # refill off a container. It was only ever set in the game of the player who picked it: a guest's storage was an
+    # ordinary container on the host, whose refill emptied it for everyone.
+    MARK_KIT = r"""
+        OPT = LC:gsub(":OpenContainer$", ":OnExecuteInteract")
+        REFILL = true
+        util.cdo = function() return { GetConsoleVariableBoolValue = function(_, n) return n == "Difficulty.Refill" and REFILL end } end
+        function store(cname, x)
+            local o = box(cname, x, { MarkedAsStorageContainer = false })
+            o.ContainerLooted = true
+            o.BP_JigMultiplayer = obj({ ["DoesContainerRefillLoot?"] = true })
+            return o
+        end
+        -- (measured in game: the hook runs after the game's function, which flips the mark on a searched container)
+        function pick(o, mark)
+            if mark and o.ContainerLooted then o.MarkedAsStorageContainer = not o.MarkedAsStorageContainer end
+            local tag = { TagName = { ToString = function() return mark and "Jig.InteractOptions.Option2" or "Jig.InteractOptions.Option1" end } }
+            if HOOKS[OPT] then HOOKS[OPT](P(o), P(nil), P(tag)) end
+        end
+    """
+    for role in ("host", "guest"):
+        L = setup(role)
+        L.execute(MARK_KIT + r"""
+            A = store("Loot_Cupboard_C", 1000)
+            pick(A, false); run(4); M0 = #SENT
+            pick(A, true); run(0.2); M1, M1N = SENT[#SENT], #SENT
+            run(4); pick(A, false); run(4); M2N = #SENT
+            pick(A, true); run(0.2); M3 = SENT[#SENT]
+            -- not searched: the game leaves the mark alone, and "unmarked" from here would take the other player's off
+            X = store("Loot_Bin_C", 1500); X.ContainerLooted = false; M4 = #SENT; pick(X, true); run(0.2); M5 = #SENT
+        """)
+        check(L.eval('M5') == L.eval('M4'), "%s: the option on a container not searched yet changes and sends nothing" % role)
+        check(L.eval('M0') == 0, "%s: a container only opened: no mark is sent" % role)
+        check(L.eval('M1') == "M Loot_Cupboard_C@100,0,0" and L.eval('M1N') == 1,
+              "%s: marked as storage: the other game is told (%s)" % (role, L.eval('M1')))
+        check(L.eval('M2N') == L.eval('M1N'), "%s: ...once, opening it later sends nothing" % role)
+        check(L.eval('M3') == "U Loot_Cupboard_C@100,0,0", "%s: the mark taken off again is told too (%s)" % (role, L.eval('M3')))
+        L.execute(r"""
+            B = store("Loot_Fridge_C", 2000); B.ContainerLooted = false
+            N0 = #SENT; INBOX = { "M Loot_Fridge_C@200,0,0" }; run(4)
+            B1, B2, B3, N1 = B.MarkedAsStorageContainer, B.BP_JigMultiplayer["DoesContainerRefillLoot?"], B.ContainerLooted, #SENT
+            RM = RELAYS[#RELAYS]
+            pick(B, false); run(4); N1B = #SENT
+            INBOX = { "U Loot_Fridge_C@200,0,0" }; run(0.2)
+            B4, B5 = B.MarkedAsStorageContainer, B.BP_JigMultiplayer["DoesContainerRefillLoot?"]
+            INBOX = { "M Loot_Fridge_C@200,0,0" }; run(0.2); REFILL = false; INBOX = { "U Loot_Fridge_C@200,0,0" }; run(0.2)
+            B6 = B.BP_JigMultiplayer["DoesContainerRefillLoot?"]
+        """)
+        check(L.eval('B1') is True and L.eval('B2') is False,
+              "%s: the other player's storage is storage here, and the refill leaves it (%s, refills %s)" % (role, L.eval('B1'), L.eval('B2')))
+        check(L.eval('B3') is True, "%s: ...and searched (the game only offers the mark on a searched container)" % role)
+        # (both players change it at the same moment: the host's word is the last one in both games, so it answers with
+        # what it took over; a guest answers nothing)
+        echo = 1 if role == "host" else 0
+        check(L.eval('N1') - L.eval('N0') == echo and L.eval('N1B') == L.eval('N1'),
+              "%s: ...%s" % (role, "the host confirms it once" if echo else "and never sent back"))
+        if echo:
+            check(L.eval('SENT[N0 + 1]') == "M Loot_Fridge_C@200,0,0", "host: ...with the mark it took over (%s)" % L.eval('SENT[N0 + 1]'))
+        check(L.eval('B4') is False and L.eval('B5') is True, "%s: unmarked by the other player: it refills again" % role)
+        check(L.eval('B6') is False, "%s: ...but not in a world whose refills are off" % role)
+        if role == "host":
+            check(L.eval('RM') == "M Loot_Fridge_C@200,0,0", "host: a guest's mark is passed on to the other guests (%s)" % L.eval('RM'))
+        # its container isn't loaded here: the mark waits as long as it takes (dropped, the items in it are lost)
+        L.execute(r"""
+            INBOX = { "M Far_Locker_C@9000,0,0" }; run(900)
+            FARC = store("Far_Locker_C", 90000); run(31)
+            INBOX = { "M Two_C@9100,0,0" }; run(0.2); INBOX = { "U Two_C@9100,0,0" }; run(0.2)
+            TWO = store("Two_C", 91000); run(31)
+        """)
+        check(L.eval('FARC.MarkedAsStorageContainer') is True and L.eval('FARC.BP_JigMultiplayer["DoesContainerRefillLoot?"]') is False,
+              "%s: storage not loaded here yet is marked when it shows up, 15 min later too" % role)
+        check(L.eval('TWO.MarkedAsStorageContainer') is False, "%s: ...as the last word on it says" % role)
+        # my own refill of it still waits to go out when the other player marks it; and a container not searched here
+        # doesn't turn searched by losing its mark
+        L.execute(r"""
+            RF = LC:gsub(":OpenContainer$", ":Bind_Refill")
+            local many = {}
+            for i = 1, 300 do many[i] = store("Wave_C", 200000 + i * 10); HOOKS[RF](P(many[i])); many[i].ContainerLooted = false end
+            W0 = #SENT; run(0.1)
+            local out = {}
+            for i = W0 + 1, #SENT do out[SENT[i]] = true end
+            for i = 1, 300 do local id = "Wave_C@" .. (20000 + i) .. ",0,0"; if not out["R " .. id] then WID, WB = id, many[i]; break end end
+            INBOX = { "M " .. WID }; run(20)
+            WR = 0
+            for i = W0 + 1, #SENT do if SENT[i] == "R " .. WID then WR = WR + 1 end end
+            WM = WB.MarkedAsStorageContainer
+            V = store("Loot_Crate_C", 7000); V.MarkedAsStorageContainer, V.ContainerLooted = true, false
+            INBOX = { "U Loot_Crate_C@700,0,0" }; run(0.2)
+        """)
+        check(L.eval('WM') is True and L.eval('WR') == 0, "%s: my refill of it from before the mark isn't sent any more (%s)" % (role, L.eval('WR')))
+        check(L.eval('V.MarkedAsStorageContainer') is False and L.eval('V.ContainerLooted') is False,
+              "%s: unmarking leaves the searched state alone" % role)
+        # review R2 (1): two containers of one kind 60 cm apart, the one meant not loaded here - its neighbour is not it
+        L.execute(r"""
+            Y = store("Locker_C", 300060)
+            INBOX = { "M Locker_C@30000,0,0" }; run(20); Y1 = Y.MarkedAsStorageContainer
+            pick(Y, true); run(0.2)
+            INBOX = { "U Locker_C@30000,0,0" }; run(20); Y2 = Y.MarkedAsStorageContainer
+            INBOX = { "M Locker_C@30000,0,0" }; run(1)
+            X1 = store("Locker_C", 300000); run(31); X1M = X1.MarkedAsStorageContainer
+            Z = store("Shelf_C", 400010); INBOX = { "M Shelf_C@40000,0,0" }; run(1)
+        """)
+        check(L.eval('Y1') is False, "%s: a mark for a container not loaded here never goes to its neighbour" % role)
+        check(L.eval('Y2') is True, "%s: ...nor does an unmark take the neighbour's off" % role)
+        check(L.eval('X1M') is True, "%s: ...it goes to the one meant when that shows up" % role)
+        check(L.eval('Z.MarkedAsStorageContainer') is True, "%s: the same spot rounded one step apart (10 cm) is still that container" % role)
+        # review R2 (3): the container's own save data can come in after the mark was set and take it off again
+        L.execute(r"""
+            INBOX = { "M Slow_C@50000,0,0" }; run(1)
+            SL = store("Slow_C", 500000); run(20); S1 = SL.MarkedAsStorageContainer
+            Q = store("Quick_C", 510000); INBOX = { "M Quick_C@51000,0,0" }; run(1); Q1 = Q.MarkedAsStorageContainer
+            Q.MarkedAsStorageContainer = false; Q.BP_JigMultiplayer["DoesContainerRefillLoot?"] = true; run(31)
+            Q2, Q3 = Q.MarkedAsStorageContainer, Q.BP_JigMultiplayer["DoesContainerRefillLoot?"]
+            -- once it held it is this game's own state: never set again
+            run(60); Q.MarkedAsStorageContainer = false; run(60); Q4 = Q.MarkedAsStorageContainer
+            -- and the player here taking it off right after it came is the last word
+            K = store("Kept_C", 520000); INBOX = { "M Kept_C@52000,0,0" }; run(1); pick(K, true); run(60); K1 = K.MarkedAsStorageContainer
+        """)
+        check(L.eval('S1') is True and L.eval('Q1') is True, "%s: marked when it shows up" % role)
+        check(L.eval('Q2') is True and L.eval('Q3') is False, "%s: a mark the container's own load took off again is set again" % role)
+        check(L.eval('Q4') is False, "%s: ...but not once it had held" % role)
+        check(L.eval('K1') is False, "%s: taken off by the player here right after: stays off" % role)
+        L.execute(r"""
+            -- another mark coming in right after doesn't end the first one's hold early
+            H = store("Hold_C", 530000); INBOX = { "M Hold_C@53000,0,0" }; run(1)
+            INBOX = { "M Nowhere_C@54000,0,0" }; run(1)
+            H.MarkedAsStorageContainer = false; run(31); H1 = H.MarkedAsStorageContainer
+            -- one above the other (a shelf of the same boxes): not the one meant either
+            UP = store("Tier_C", 550000); UP.K2_GetActorLocation = function() return { X = 550000, Y = 0, Z = 50 } end
+            looted.forget(); INBOX = { "M Tier_C@55000,0,0" }; run(31); UP1 = UP.MarkedAsStorageContainer
+            SIDE = store("Row_C", 560000); SIDE.K2_GetActorLocation = function() return { X = 560000, Y = 50, Z = 0 } end
+            looted.forget(); INBOX = { "M Row_C@56000,0,0" }; run(31); SIDE1 = SIDE.MarkedAsStorageContainer
+            -- a container that never keeps it isn't written to for ever
+            local w, n = store("Never_C", 570000), 0
+            setmetatable(w, { __newindex = function(_, k) if k == "MarkedAsStorageContainer" then n = n + 1 end end })
+            rawset(w, "MarkedAsStorageContainer", nil)
+            INBOX = { "M Never_C@57000,0,0" }; run(400); NEVER = n
+        """)
+        check(L.eval('H1') is True, "%s: a second mark right after doesn't end the first one's watch" % role)
+        check(L.eval('UP1') is False and L.eval('SIDE1') is False, "%s: the same container half a metre higher or to the side isn't it" % role)
+        check(L.eval('NEVER') == 5, "%s: a container that never keeps the mark is given up on after 5 tries (%s)" % (role, L.eval('NEVER')))
+
+    # review R2 (2): the host hasn't loaded the container yet and its own world reloads (respawn), the guest's link
+    # starts over (init), or the game closes: the mark stays, as the put-ins kept for that container do (loot.lua)
+    import tempfile
+    d = tempfile.mkdtemp(prefix="ssmarks")
+    path = os.path.join(d, "mirror_coop_storage_marks.txt")
+    def on_disk():
+        return open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    L = setup("host")
+    L.execute(MARK_KIT + r"""
+        DIR = ...
+        package.loaded["mirror.localdir"] = { get = function() return DIR end }
+        SH = {}
+        package.loaded["mirror.peers"].shared = function(n, i) SH[n] = SH[n] or i; return SH[n] end
+        SLOT = "Slot1"
+        SES = { in_world = function() return true end, world_save = function() return SLOT end }
+        function start()
+            SH = {}
+            package.loaded["mirror.looted"] = nil
+            looted = require("mirror.looted"); looted.init({}, "host", SES)
+        end
+        start(); run(1)
+        INBOX = { "M Far_A_C@1000,0,0", "M Far_B_C@2000,0,0", "M Far_C_C@3000,0,0", "U Far_C_C@3000,0,0" }; run(1)
+        for _, f in ipairs(RESETS) do f() end   -- the host respawns
+        A = store("Far_A_C", 10000); run(31); A1 = A.MarkedAsStorageContainer
+        looted.init({}, "host", SES)            -- the guest was silent and its link starts over
+        run(1)
+    """, d.replace("\\", "/"))
+    check(L.eval('A1') is True, "host: a mark that waits outlasts the host's own world reload")
+    check("Slot1\tFar_B_C@2000,0,0\t1" in on_disk() and "Slot1\tFar_C_C@3000,0,0\t0" in on_disk(),
+          "host: ...and is on disk with its world, as the last word says (%r)" % on_disk()[:160])
+    L.execute(r"""
+        B = store("Far_B_C", 20000); SLOT = "Slot2"; B.MarkedAsStorageContainer = false
+        start(); run(40); B0 = B.MarkedAsStorageContainer
+        SLOT = "Slot1"; start(); run(5); B1 = B.MarkedAsStorageContainer; run(40)
+        local f = io.open(DIR .. "/mirror_coop_storage_marks.txt"); HELD = f:read("a"); f:close()
+        INBOX = { "M not/an?id", "M Far_D_C@1,2", "M Far_E_C@4000,0,0" }; run(1)
+        C = store("Far_C_C", 30000); C.MarkedAsStorageContainer = true; run(40)
+        -- the level is loading: no save name for a moment, the mark is about the world just left
+        SLOT = nil; INBOX = { "M Far_F_C@5000,0,0" }; run(1); SLOT = "Slot1"
+        for _, f in ipairs(RESETS) do f() end
+        run(1)
+    """)
+    check(L.eval('B0') is False, "host: another save's game leaves its containers alone")
+    check(L.eval('B1') is True, "host: the next game of that save marks it")
+    check(L.eval('HELD') == "Slot1\tFar_C_C@3000,0,0\t0\n", "host: ...and once it held, only what still waits is on disk (%r)" % L.eval('HELD'))
+    check(L.eval('C.MarkedAsStorageContainer') is False, "host: ...and a waiting unmark is applied as well")
+    check(sorted(on_disk().split("\n")) == ["", "Slot1\tFar_E_C@4000,0,0\t1", "Slot1\tFar_F_C@5000,0,0\t1"],
+          "host: applied ones are off the disk, what isn't a container's id never got there (%r)" % on_disk()[:200])
+    L.execute(r"""
+        -- another save is loaded: until its name is known nothing that waits for the last one is set on its containers
+        G = store("Far_F_C", 50000); SLOT = nil
+        for _, f in ipairs(RESETS) do f() end
+        run(40); G1 = G.MarkedAsStorageContainer; SLOT = "Slot2"; run(40); G2 = G.MarkedAsStorageContainer
+        -- three players: each guest has its own copy of this module, one of them sets the marks, whoever they came to
+        SLOT = "Slot3"; run(3)
+        MAIN = {}; package.loaded["mirror.peers"].main = function() return MAIN end; run(3)
+        T3 = store("Three_C", 600000); INBOX = { "M Three_C@60000,0,0" }; run(31); T1 = T3.MarkedAsStorageContainer
+        DUE = SH.storage_marks.due
+        MAIN = looted; run(3); T2 = T3.MarkedAsStorageContainer
+        -- a flood of ids for places that don't exist stays small on the disk
+        run(40); for i = 1, 700 do INBOX[i] = "M Flood_C@" .. i .. ",0,900" end; run(1)
+        FLOOD = 0; for _ in pairs(SH.storage_marks.by.Slot3) do FLOOD = FLOOD + 1 end
+    """)
+    check(L.eval('G1') is False and L.eval('G2') is False, "host: a level that loads another save doesn't get the last one's marks")
+    check(L.eval('T1') is False and L.eval('DUE') is True and L.eval('T2') is True,
+          "host, 3 players: the main copy sets a mark that came to another copy (%s, %s)" % (L.eval('T1'), L.eval('T2')))
+    check(L.eval('FLOOD') == 500, "host: at most 500 marks wait per world (%s)" % L.eval('FLOOD'))
+    # a guest at home marks its own world's containers: not the host's business
+    L = setup("guest", False)
+    L.execute(MARK_KIT + r"""
+        A = store("Loot_Cupboard_C", 1000); pick(A, true); run(1); HOME = #SENT
+    """)
+    check(L.eval('A.MarkedAsStorageContainer') is True and L.eval('HOME') == 0, "guest at home: its own world's storage marks aren't sent")
 
 
 def looted_refill_wave_is_spread_and_walks_once():
@@ -12919,6 +14653,14 @@ def looted_refill_wave_is_spread_and_walks_once():
         NEWB = box("Late_C", 9900000); NEWB.ContainerLooted = false
         W0 = WALKS; INBOX = { "S Late_C@990000,0,0" }; tick(); tick()
         LATE_OK, LATE_W = NEWB.ContainerLooted == true, WALKS - W0
+        -- one goes without a word (kit 2026-12-29: no EndPlay for a class without its own) and a new one gets its address
+        SWAP_OLD = table.remove(WORLD, 5)
+        SWAP = box("Late2_C", 9800000, true); SWAP.ContainerLooted = false
+        SWAP.GetAddress = SWAP_OLD.GetAddress
+        SWAP_OLD.GetClass, SWAP_OLD.K2_GetActorLocation = SWAP.GetClass, SWAP.K2_GetActorLocation
+        HOOKS[LCP .. ":ReceiveBeginPlay"]({ get = function() return SWAP end })
+        W0 = WALKS; INBOX = { "S Late2_C@980000,0,0" }; tick(); tick()
+        SWAP_OK, SWAP_W = SWAP.ContainerLooted == true, WALKS - W0
         W1 = WALKS; INBOX = { "S Nowhere_C@1,2,3" }; for i = 1, 120 do tick(0.5) end
         GONE_W = WALKS - W1
         WAITING = looted._test.later()["Nowhere_C@1,2,3"] ~= nil
@@ -12971,6 +14713,8 @@ def looted_refill_wave_is_spread_and_walks_once():
           "an ended container leaves the table: a search for it waits, the old object untouched (%s)" % L.eval('TOUCH2'))
     check(L.eval('LATE_OK') and L.eval('LATE_W') == 0,
           "a container that came after the walk is found without a walk (%s, %s walks)" % (L.eval('LATE_OK'), L.eval('LATE_W')))
+    check(L.eval('SWAP_OK') and L.eval('SWAP_W') == 0,
+          "...also one whose address was another container's before (%s, %s walks)" % (L.eval('SWAP_OK'), L.eval('SWAP_W')))
     check(L.eval('WAITING') and L.eval('GONE_W') <= 3,
           "one that isn't here waits; its retries for a minute walk the three masters once at most (%s walks)"
           % L.eval('GONE_W'))
@@ -14564,6 +16308,488 @@ def event_sites_follow_the_host():
           "settlements and quest prefabs are left alone")
     G.execute('for i = 1, 6 do prefabs.tick(5) end')
     check(G.eval('n("Prefab_CrashedMilitaryPlane_C")') == 1, "and only once")
+    # kit 2026-12-29: the observatory (bandits or zombies, by each game's own player's days) stood twice on the guest
+    H, G = side("host"), side("guest")
+    H.execute('prefab("Alternate_CoyotesObservatory_C", 22600, 2600); prefabs.tick(5)')
+    sent = H.eval('blobs_out.prefabs') or ""
+    check(sent.startswith("Alternate_CoyotesObservatory_C "), "the host's observatory is sent (%r)" % sent)
+    G.execute('GI = obj({ ReferencedObjects = { n = 0, GetArrayNum = function(self) return self.n end } }); '
+              'setmetatable(GI.ReferencedObjects, { __newindex = function(t, k, v) rawset(t, k, v); t.n = k end }); '
+              'FindFirstOf = function(c) if c == "SD_GameInstance_C" then return GI end end; '
+              'prefab("Alternate_CoyotesObservatory_C", 22600, 2600); prefab("Alternate_InfectedObservatory_C", 22600, 2600); '
+              'blobs_in.prefabs = ...; for i = 1, 8 do prefabs.tick(5) end; '
+              'for i = 1, 3 do util.new_frame(); require("mirror.animgate").tick() end', sent)
+    check(G.eval('n("Alternate_CoyotesObservatory_C")') == 1 and G.eval('n("Alternate_InfectedObservatory_C")') == 0,
+          "the guest has that one and no other (%s, %s)" % (G.eval('n("Alternate_CoyotesObservatory_C")'), G.eval('n("Alternate_InfectedObservatory_C")')))
+
+
+PLACE_FAKES = r"""
+    CLOCK = 100; os.clock = function() return CLOCK end
+    util = require("mirror.util")
+    WORLD, WALKED = {}, true
+    util.instances = function(c)
+        local l = {}
+        for _, a in ipairs(WORLD[c] or {}) do if not a.gone or a.lingers then l[#l + 1] = a end end
+        return l, WALKED
+    end
+    -- as in the game (kit 2026-12-29): a destroyed actor stays listed and valid, at 0,0,0, until the garbage collection;
+    -- after that its address is the next new actor's
+    util.class_name = function(o) return o.cls end
+    function put(c, x, y, t)
+        local a = obj(t or {})
+        a.cls, a.at, a.Tags = c, { X = x, Y = y, Z = 100 }, { n = 0, GetArrayNum = function(self) return self.n end }
+        setmetatable(a.Tags, { __newindex = function(s, k, v) rawset(s, k, v); s.n = k end })
+        a.IsValid = function() return not a.gone or a.lingers == true end
+        -- (false again once the destroy is done: kit 2026-12-29, 40 mines spawned, 20 gone at once, true for none)
+        a.IsActorBeingDestroyed = function() return false end
+        a.GetParentActor = function() return a.parent end
+        a.ActorHasTag = function(_, tag) for i = 1, a.Tags.n do if a.Tags[i] == tag then return true end end return false end
+        a.K2_GetActorLocation = function() return a.at end
+        a.K2_GetActorRotation = function() return { Pitch = 0, Yaw = 45, Roll = 0 } end
+        a.K2_DestroyActor = function() a.gone, a.lingers, a.at = true, true, { X = 0, Y = 0, Z = 0 }; LINGER[#LINGER + 1] = a end
+        WORLD[c] = WORLD[c] or {}; table.insert(WORLD[c], a); return a
+    end
+    LINGER = {}
+    function count(c) local n = 0; for _, a in ipairs(util.instances(c)) do if not a.gone then n = n + 1 end end return n end
+    function at(c, x, y) for _, a in ipairs(util.instances(c)) do if not a.gone and a.at.X == x and a.at.Y == y then return a end end end
+    PLAYER = obj({}); PLAYER.K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 0 } end
+    RESETS, SPAWNS = {}, {}
+    package.loaded["mirror.game"] = { on_widgets_cleared = function() end, on_world_reset = function(fn) RESETS[#RESETS + 1] = fn end,
+        player = function() return PLAYER end,
+        world = function() return { SpawnActor = function(_, c, l)
+            local a = put(c.name, l.X, l.Y); SPAWNS[#SPAWNS + 1] = a
+            local old = table.remove(LINGER, 1)
+            if old then old.lingers = false; a.GetAddress = old.GetAddress end
+            if ON_SPAWN then ON_SPAWN(a) end
+            return a end } end }
+    package.loaded["mirror.loottables"] = { ready = function() return TABLES ~= false end, missing = function() return 0 end }
+    StaticFindObject = function(p) return obj({ path = p, name = p:match("%.([^%.]+)$"),
+                                                GetFullName = function() return "StaticMesh " .. p end }) end
+    JOINED = true
+    SESSION = { in_world = function() return JOINED end }
+    -- one link's own copy of the modules, as the host has for each guest: its blobs are OUT[n] / IN[n]
+    OUT, IN = {}, {}
+    function copy(n, name)
+        OUT[n], IN[n] = {}, {}
+        package.loaded["mirror.link"] = { put_blob = function(b, s) OUT[n][b] = s end, peer_age = function(t) return os.time() - t end,
+            get_blob = function(b) local s = IN[n][b]; IN[n][b] = nil; return s end }
+        package.loaded["mirror.events"], package.loaded[name] = nil, nil
+        return require(name)
+    end
+"""
+
+
+def carry(a, na, b, nb):
+    """What the link does: a name's newest body reaches the other game once per change."""
+    seen = a.eval("SEEN") or a.eval("(function() SEEN = {}; return SEEN end)()")
+    for name, body in list(a.eval("OUT")[na].items()):
+        k = "%s>%s" % (na, name)
+        if seen[k] != body:
+            seen[k] = body
+            b.eval("IN")[nb][name] = body
+
+
+def blasts_and_rocks_end_with_three_players():
+    """Review 2026-12-29: every link has its own copy of the module, and every copy hooks the same game functions. A rock
+    thrown here for the host was told on by the copy for the next guest, back and forth without end - with two players
+    there is one copy, so neither the kit nor a test saw it. Host + 2 guests, all three links."""
+    print("blasts_and_rocks_end_with_three_players")
+    WORLD = r"""
+        FNS = {}
+        util.ensure_hook = function(path, fn) local k = path:match("([^%.]+:.+)$"); FNS[k] = FNS[k] or {}; FNS[k][fn] = true; return true end
+        util.each_hook = nil
+        local function P(v) return { get = function() return v end } end
+        function fire(k, ...) for fn in pairs(FNS[k] or {}) do fn(...) end end
+        PLAYER.K2_GetActorLocation = function() return { X = 50, Y = 50, Z = 0 } end
+        package.loaded["mirror.ghost"] = { get = function() return nil end, is = function() return false end }
+        package.loaded["mirror.audio"] = { attenuation_for = function() return nil end }
+        ROCKS, BLOWN = 0, 0
+        ON_SPAWN = function(a)
+            if a.cls == "BP_ZombieBossRock_C" then
+                ROCKS = ROCKS + 1
+                a.Launch = function(self, from, to) fire("BP_ZombieBossRock_C:Launch", P(self), P(from), P(to)) end
+            end
+        end
+        MINE = put("BP_Landmine_C", 900, 0, {})
+        MINE.Event_Explode = function(self) BLOWN = BLOWN + 1; self:K2_DestroyActor(); fire("BP_Landmine_C:Event_Explode", P(self)) end
+        -- (rolled.lua has seen it: where it stood is all that's left once it went up)
+        require("mirror.peers").shared("rolled_spots")[util.addr(MINE)] = { X = 900, Y = 0, Z = 100 }
+        copies = {}
+        function start(n)
+            copies[n] = copy(n, "mirror.throwables")
+            copies[n].init({ mirror_throwables = true }, function() return true end)
+        end
+        start(1); start(2)
+        function run(s) for i = 1, math.floor(s * 10) do CLOCK = CLOCK + 0.1; util.new_frame(); for _, m in ipairs(copies) do m.tick(0.1) end end end
+        function boss() local a = put("BP_ZombieBossRock_C", 300, 0, {}); fire("BP_ZombieBossRock_C:Launch", P(a), P({ X = 300, Y = 0, Z = 100 }), P({ X = 2000, Y = 0, Z = 0 })) end
+    """
+    H, A, B = lua(), lua(), lua()
+    for L in (H, A, B):
+        L.execute(FAKES + PLACE_FAKES + WORLD + "run(3)")
+    # (links: host 1 - A 1, host 2 - B 1, A 2 - B 2)
+    links = ((H, 1, A, 1), (H, 2, B, 1), (A, 2, B, 2))
+
+    def hop():
+        for a, na, b, nb in links:
+            carry(a, na, b, nb)
+            carry(b, nb, a, na)
+        for L in (H, A, B):
+            L.execute('run(0.5)')
+
+    def told():
+        return [L.eval('OUT[%d].throws' % n) for L in (H, A, B) for n in (1, 2)]
+
+    H.execute('boss(); run(0.5)')
+    for _ in range(3):
+        hop()
+    was = told()
+    for _ in range(5):
+        hop()
+    check((H.eval('ROCKS'), A.eval('ROCKS'), B.eval('ROCKS')) == (0, 1, 1), "one rock of the host's boss: one for each guest, none back (%s, %s, %s)" % (
+        H.eval('ROCKS'), A.eval('ROCKS'), B.eval('ROCKS')))
+    check(told() == was, "...and nobody tells of it any more")
+    A.execute('MINE:Event_Explode(); run(0.5)')
+    for _ in range(3):
+        hop()
+    was = told()
+    for _ in range(5):
+        hop()
+    check((H.eval('BLOWN'), A.eval('BLOWN'), B.eval('BLOWN')) == (1, 1, 1), "a mine a guest sets off goes up once in every game (%s, %s, %s)" % (
+        H.eval('BLOWN'), A.eval('BLOWN'), B.eval('BLOWN')))
+    check(told() == was, "...and that is the end of it too")
+
+
+def what_already_runs_reaches_whoever_joins_later():
+    """Found by reading 2026-12-29: power's message channel and the host's list of what runs shared one name, "power".
+    The guest's channel took the list first and threw it away as no message, so a generator or light already on when
+    somebody joined never came on in their game."""
+    print("what_already_runs_reaches_whoever_joins_later")
+    H, G = lua(), lua()
+    for L, role in ((H, "host"), (G, "guest")):
+        L.execute(FAKES + PLACE_FAKES + r"""
+            GEN = put("BP_LaboratoryGenerator_C", 3000, 0, { ["TurnedOn?"] = false, runs = 0 })
+            GEN.TestTurnOnOff = function(self) self["TurnedOn?"] = not self["TurnedOn?"]; self.runs = self.runs + 1 end
+            GEN.Audio = { Activate = function() end, Deactivate = function() end }
+            power = copy(1, "mirror.power")
+            power.init({}, %r, SESSION)
+            function run(s) for i = 1, math.floor(s * 10) do CLOCK = CLOCK + 0.1; power.tick(0.1) end end
+        """ % role)
+    H.execute('run(14); GEN["TurnedOn?"] = true; run(2)')
+    # (somebody joins now: only what the link still holds reaches them; messages from before the join don't count)
+    G.execute('require("mirror.events").set_cut(os.time() + 60)')
+    for _ in range(30):
+        carry(H, 1, G, 1)
+        G.execute('run(1)')
+        H.execute('run(1)')
+    check(G.eval('GEN["TurnedOn?"]') is True and G.eval('GEN.runs') == 1,
+          "a lab generator already running at the host runs for the guest who joins (on %s, switched %s times)"
+          % (G.eval('GEN["TurnedOn?"]'), G.eval('GEN.runs')))
+
+
+def rolled_things_follow_the_host():
+    """User 2026-12-29: "make sure all events and places are properly synced for all players". Each game rolls its own
+    land mines, hidden caches, briefcases, special items and area crates at every load (kit: 19 mines only on the host,
+    23 only on the guest), and what was blown up before somebody joined stood again for them."""
+    print("rolled_things_follow_the_host")
+    WORLD = r"""
+        MINE, CACHE, CASE, NEST = "BP_Landmine_C", "Container_HiddenCache_C", "BP_KeycardBriefcaseContainer_C", "BP_Infestation_C"
+        TURRET, BARREL, CAM = "BP_BanditTurret_AI_C", "BP_ExplosiveBarrelMaster_C", "BP_SecurityCamera_AI_C"
+        function mesh(p) return obj({ GetFullName = function() return "StaticMesh " .. p end }) end
+        rolled = copy(1, "mirror.rolled")
+        rolled.init({}, %r, SESSION, function() return true end)
+        function run(s) local n = 0; while n < s do n = n + 0.5; CLOCK = CLOCK + 0.5; T = (T or 0) - 0.5
+            if T <= 0 then T = rolled.tick(0.5) or 0 end end end
+        -- (naps: phase1 hands over all the time since the last run)
+        function run(s) for i = 1, s * 2 do CLOCK = CLOCK + 0.5; rolled.tick(0.5) end end
+    """
+    H, G = lua(), lua()
+    H.execute(FAKES + PLACE_FAKES + WORLD % "host" + r"""
+        put(MINE, 1000, 1000); put(MINE, 2000, 2000); put(MINE, 2050, 2000); put(CACHE, 5000, 100)
+        put(NEST, 7000, 0, { ["RandomInfestation?"] = true, NormalMesh = mesh("/Game/I/SM_A.SM_A"), DestroyedMesh = mesh("/Game/I/SM_B.SM_B") })
+        put(NEST, 8000, 0, { ["RandomInfestation?"] = false })
+        CAMP = obj({ cls = "Prefab_LargeBanditCamp_C" })
+        put("Container_CompoundCrate_C", 9000, 0).parent = CAMP
+        T1 = put(TURRET, 9100, 0); T1.parent = CAMP
+        T2 = put(TURRET, 9300, 0); T2.parent = CAMP
+        put(BARREL, 400, 400)
+        put(MINE, 0, 0).at.Z = 0       -- (a template at the world's origin)
+        run(15); EARLY = OUT[1].rolled; run(15)
+    """)
+    check(H.eval('EARLY') is None, "nothing is sent while the map still rolls")
+    body = H.eval('OUT[1].rolled') or ""
+    check(body.count("\n1000.0") == 1 and "Compound" not in body and "\n9000.0" not in body and "\n8000.0" not in body
+          and "\n0.0" not in body and "7000.0 0.0 100.0 0.0 45.0 0.0 /Game/I/SM_A.SM_A /Game/I/SM_B.SM_B" in body,
+          "the host's list: its own rolls, no part of a camp but the turrets, no nest of the map's own")
+    G.execute(FAKES + PLACE_FAKES + WORLD % "guest" + r"""
+        SAME = put(MINE, 1000, 1000); put(MINE, 3000, 3000); put(CACHE, 5000, 900); put(CASE, 100, 7000)
+        PRIMARY = put(NEST, 8000, 0, { ["RandomInfestation?"] = false })
+        CAMP = obj({ cls = "Prefab_LargeBanditCamp_C" }); QUEST = obj({ cls = "Prefab_Quest_BanditCamp1_C" })
+        CRATE = put("Container_CompoundCrate_C", 9000, 0); CRATE.parent = CAMP
+        T1 = put(TURRET, 9100, 0); T1.parent = CAMP
+        T2 = put(TURRET, 9300, 0); T2.parent = CAMP
+        TQ = put(CAM, 9900, 0); TQ.parent = QUEST
+        put(BARREL, 400, 400); put(BARREL, 800, 800)
+        -- a mine placed takes itself away half the time, in its BeginPlay
+        ON_SPAWN = function(a) if a.cls == MINE then ROLL = not ROLL; if ROLL then a:K2_DestroyActor() end end end
+    """)
+    carry(H, 1, G, 1)
+    G.execute('run(20); EARLY = { count(MINE), count(CASE) }; run(30)')
+    check(G.eval('EARLY[1]') == 2 and G.eval('EARLY[2]') == 1, "the guest's own rolls run first: nothing is touched yet")
+    check(G.eval('count(MINE)') == 3 and G.eval('at(MINE, 2000, 2000) and at(MINE, 2050, 2000)') and not G.eval('at(MINE, 3000, 3000)')
+          and not G.eval('SAME.gone'), "the guest has the host's mines, all of them and no other (%s)" % G.eval('count(MINE)'))
+    check(G.eval('count(CACHE)') == 1 and G.eval('at(CACHE, 5000, 100)'), "...the hidden cache where the host's is")
+    check(G.eval('count(CASE)') == 0, "...and no briefcase the host doesn't have")
+    check(G.eval('at(CACHE, 5000, 100):ActorHasTag("EMS_SkipSave")') is True, "what is placed is never saved")
+    nest = G.eval('at(NEST, 7000, 0)')
+    check(nest is not None and G.eval('at(NEST, 7000, 0)["RandomInfestation?"]') is True
+          and G.eval('at(NEST, 7000, 0).NormalMesh.path') == "/Game/I/SM_A.SM_A", "a random nest comes with the host's looks")
+    check(not G.eval('PRIMARY.gone') and not G.eval('CRATE.gone') and not G.eval('TQ.gone'),
+          "the map's own nests, a camp's crate and a quest camp's camera are left alone")
+    check(G.eval('count(BARREL)') == 1, "a barrel blown up before the guest came is gone for them too")
+    n = G.eval('#SPAWNS')
+    G.execute('run(60)')
+    check(G.eval('#SPAWNS') == n and G.eval('count(MINE)') == 3,
+          "...and then it is quiet: nothing placed again, nothing taken away (%s, %s, %s mines)" % (n, G.eval('#SPAWNS'), G.eval('count(MINE)')))
+    # kit 2026-12-29: 6 of the host's mines placed here were taken away again - each had an earlier, removed mine's
+    # address, and passed for that one
+    H.execute('put(MINE, 3500, 3500); put(MINE, 3600, 3600); run(4)')
+    # (two that aren't the host's are seen, end, and are collected before the next look: the next two get their addresses)
+    G.execute('put(MINE, 4000, 4000); put(MINE, 4100, 4100); run(2); '
+              'for _, x in ipairs({ 4000, 4100 }) do local o = at(MINE, x, x); o.gone = true; table.insert(LINGER, 1, o) end; ON_SPAWN = nil')
+    carry(H, 1, G, 1)
+    G.execute('run(40)')
+    check(G.eval('at(MINE, 3500, 3500) and at(MINE, 3600, 3600)') and G.eval('count(MINE)') == 5,
+          "mines placed at an address another one had before stay (%s)" % G.eval('count(MINE)'))
+    H.execute('at(MINE, 3500, 3500).gone = true; at(MINE, 3600, 3600).gone = true; run(4)')
+    carry(H, 1, G, 1)
+    G.execute('run(20)')
+    # a turret destroyed at the host
+    H.execute('T1.gone = true; run(4)')
+    carry(H, 1, G, 1)
+    G.execute('run(1); STILL = not T1.gone; run(10)')
+    check(G.eval('STILL') is True and G.eval('T1.gone') is True and not G.eval('T2.gone'),
+          "the host's turret is destroyed: the guest's goes too, and only that one (its blast had time to come first)")
+    # what the guest used up isn't handed out again
+    G.execute('at(CACHE, 5000, 100).gone = true; run(30)')
+    check(G.eval('count(CACHE)') == 0, "a cache that went here isn't placed a second time")
+    # home and back: the same list still holds
+    G.execute('JOINED = false; run(2); for _, f in ipairs(RESETS) do f() end; WORLD = {}; put(MINE, 6000, 6000); JOINED = true; run(50)')
+    check(G.eval('count(MINE)') == 3 and not G.eval('at(MINE, 6000, 6000)') and G.eval('count(CACHE)') == 1,
+          "somebody who comes back gets the host's again (%s mines)" % G.eval('count(MINE)'))
+    # loot tables not in memory: a container's BeginPlay would load them inside our SpawnActor (DBG-016)
+    G.execute('TABLES = false; for _, f in ipairs(RESETS) do f() end; WORLD = {}; run(40)')
+    check(G.eval('count(CACHE)') == 0 and G.eval('count(MINE)') == 3, "no container is placed before the loot tables are in memory")
+    G.execute('TABLES = true; run(10)')
+    check(G.eval('count(CACHE)') == 1, "...and once they are, it is")
+    # a second guest: its own copy on the host sends the same list, read once for both
+    H.execute(r"""
+        rolled2 = copy(2, "mirror.rolled"); rolled2.init({}, "host", SESSION, function() return true end)
+        ASKED = 0; local real = util.instances
+        util.instances = function(...) ASKED = ASKED + 1; return real(...) end
+        for i = 1, 80 do CLOCK = CLOCK + 0.5; rolled.tick(0.5); rolled2.tick(0.5) end
+    """)
+    check(H.eval('OUT[2].rolled == OUT[1].rolled') is True, "a second guest gets the same list")
+    check(H.eval('ASKED') <= 11 * 24, "...without reading the world twice (%s class lists in 40 s)" % H.eval('ASKED'))
+    # nothing is taken away on a list the host could not finish
+    H.execute('for _, f in ipairs(RESETS) do f() end; OUT[1].rolled = nil; WALKED = false; run(40)')
+    check(H.eval('OUT[1].rolled') is None, "a host that hasn't looked at every class yet sends no half list")
+
+
+def places_are_the_same_for_everyone():
+    """User 2026-12-29: trash broken up, a turret's gun taken, an area's crate opened, a keypad door's code and a well's
+    water were each game's own (kit: code 2846 on the host, 8221 on the guest)."""
+    print("places_are_the_same_for_everyone")
+    WORLD = r"""
+        function build()
+            WORLD = {}
+            TRASH = put("TrashObject_C", 100, 0, { IsDestroyed = false, solid = true })
+            TRASH.SetActorHiddenInGame = function(self, h) self.hidden = h end
+            TRASH.SetActorEnableCollision = function(self, on) self.solid = on end
+            TRASH2 = put("TrashObject_C", 300, 0, { IsDestroyed = false })
+            TRASH2.SetActorHiddenInGame, TRASH2.SetActorEnableCollision = TRASH.SetActorHiddenInGame, TRASH.SetActorEnableCollision
+            GUN = put("BP_BanditTurret_AI_C", 500, 0, { BP_TurretAIComponent = { Dead = false, ["Can Attack"] = true }, Turret = {} })
+            GUN.Turret.SetVisibility = function(self, on) GUN.shown = on end
+            AREA = put("BP_POIManager_C", 700, 0, { ["UniqueContainerLooted?"] = false, BossesDefeated = 0 })
+            AREA.BossDeath = function(self) self.BossesDefeated = self.BossesDefeated + 1 end
+            NOTE = obj({ Code = 0 })
+            PAD = put("BP_KeypadDoor_C", 900, 0, { Code = 1111, NoteRef = NOTE })
+            WELL = put("BP_WaterWell_C", 1100, 0, { CurrentWater = 500 })
+            -- (it starts with DelayUntilNextTick: the number changes one frame later, live 2026-12-29)
+            NEXT = {}
+            WELL.Event_UpdateWater = function(self, v, less) NEXT[self] = { v = v, less = less } end
+            function next_tick()
+                local q = NEXT; NEXT = {}
+                for o, w in pairs(q) do o.CurrentWater = math.max(0, math.min(1000, o.CurrentWater + (w.less and -w.v or w.v))) end
+            end
+        end
+        build()
+        mods = {}
+        function start(n, role) mods[n] = copy(n, "mirror.places"); mods[n].init({}, role, SESSION, function() return true end) end
+        function run(s) for i = 1, math.floor(s * 10) do CLOCK = CLOCK + 0.1; next_tick(); for _, m in ipairs(mods) do m.tick(0.1) end end end
+    """
+    H, A, B = lua(), lua(), lua()
+    for L in (H, A, B):
+        L.execute(FAKES + PLACE_FAKES + WORLD)
+    H.execute('start(1, "host"); start(2, "host"); PAD.Code = 2846; NOTE.Code = 2846; TRASH2.IsDestroyed = true')
+    A.execute('start(1, "guest"); PAD.Code = 8221; NOTE.Code = 8221')
+    B.execute('start(1, "guest"); PAD.Code = 5555; NOTE.Code = 5555')
+
+    def play(s):
+        for _ in range(s * 2):
+            for L in (H, A, B):
+                L.execute('run(0.5)')
+            carry(H, 1, A, 1); carry(H, 2, B, 1); carry(A, 1, H, 1); carry(B, 1, H, 2)
+
+    play(12)
+    for L, who in ((A, "first"), (B, "second")):
+        check(L.eval('PAD.Code') == 2846 and L.eval('NOTE.Code') == 2846, "the %s guest's keypad door and note have the host's code" % who)
+        check(L.eval('TRASH2.IsDestroyed') is True and L.eval('TRASH2.hidden') is True and L.eval('TRASH2.solid') is False
+              and L.eval('TRASH.IsDestroyed') is False, "...and the trash broken up before they came is gone (the other pile isn't)")
+    A.execute('TRASH.IsDestroyed = true; GUN.BP_TurretAIComponent.Dead = true; AREA["UniqueContainerLooted?"] = true; run(1.5); WELL.CurrentWater = WELL.CurrentWater - 200')
+    play(12)
+    for L, who in ((H, "the host"), (B, "the second guest")):
+        check(L.eval('TRASH.IsDestroyed') is True and L.eval('TRASH.hidden') is True, "a pile broken up by the first guest is gone for %s" % who)
+        check(L.eval('GUN.BP_TurretAIComponent.Dead') is True and L.eval('GUN.BP_TurretAIComponent["Can Attack"]') is False
+              and L.eval('GUN.shown') is False, "...the turret whose gun they took stands without one, and doesn't shoot")
+        check(L.eval('AREA["UniqueContainerLooted?"]') is True, "...the area's crate counts as opened")
+        check(abs(L.eval('WELL.CurrentWater') - 300) <= 10, "...and the well has as much less (%s)" % L.eval('WELL.CurrentWater'))
+    check(abs(A.eval('WELL.CurrentWater') - 300) <= 10, "the drink counts once for the one who drank (%s)" % A.eval('WELL.CurrentWater'))
+    H.execute('AREA:BossDeath(); AREA:BossDeath()')
+    play(6)
+    check(A.eval('AREA.BossesDefeated') == 2 and B.eval('AREA.BossesDefeated') == 2 and H.eval('AREA.BossesDefeated') == 2,
+          "two bosses dead at the host: two for everyone (%s, %s)" % (A.eval('AREA.BossesDefeated'), B.eval('AREA.BossesDefeated')))
+    # the well fills by itself in every game: a little off is left alone
+    H.execute('WELL.CurrentWater = 306'); A.execute('CALLS = 0; local f = WELL.Event_UpdateWater; WELL.Event_UpdateWater = function(...) CALLS = CALLS + 1; return f(...) end')
+    play(12)
+    check(A.eval('CALLS') == 0, "a well a little off is only timing: nothing is set")
+    # a guest leaves and comes back into a fresh copy of the host's save: everything is as the host has it
+    A.execute('JOINED = false; run(1); for _, f in ipairs(RESETS) do f() end; build(); JOINED = true')
+    play(12)
+    check(A.eval('TRASH.IsDestroyed') is True and A.eval('GUN.BP_TurretAIComponent.Dead') is True and A.eval('PAD.Code') == 2846
+          and A.eval('AREA["UniqueContainerLooted?"]') is True, "somebody who comes back finds all of it as it is")
+    # a message for a place that isn't in the host's world, or no such kind: ignored
+    H.execute('BEFORE = OUT[1].place_state')
+    A.execute('require("mirror.events")')
+    H.execute('for _, bad in ipairs({ "trash 1,2 1", "nope 10,0,10 1", "well 110,0,10 99999", "keypad 90,0,10 7", "area 70,0,10 0/9" }) do '
+              'IN[1].places = string.format("bad%d 1 %d %s", os.time() + _, os.time(), bad); run(1.5) end')
+    check(H.eval('PAD.Code') == 2846 and H.eval('AREA.BossesDefeated') == 2 and abs(H.eval('WELL.CurrentWater') - 306) <= 10,
+          "a guest can't set a code, a boss count or an impossible drink")
+
+
+def doors_opened_before_somebody_joined_stand_open_for_them():
+    """Kit 2026-12-29: a settlement's barrier gate raised by the host while alone was down for the guest who joined
+    after: its door list held only changes seen since the join, and the gate's class was walked again after 5 min.
+    The same for what is new here: the lab's circuit box and stairwell lights, the police lever, radios."""
+    print("doors_opened_before_somebody_joined_stand_open_for_them")
+    WORLD = r"""
+        package.loaded["mirror.ghost"] = { get = function() return obj({}) end }
+        CB, REWALKS = {}, 0
+        util.on_instance = function(c, fn) CB[c] = CB[c] or {}; table.insert(CB[c], fn) end
+        util.instances_rewalk = function(c) REWALKS = REWALKS + 1 end
+        -- as decompiled: the gate's Open? is true while it is SHUT
+        function gate(x) local g = put("BP_BarrierGate_C", x, 0, { ["Open?"] = true, presses = 0 })
+            g.Event_Door = function(self) self["Open?"] = not self["Open?"]; self.presses = self.presses + 1 end return g end
+        function comp(t) t.K2_SetRelativeRotation = function(s, r) s.yaw = r.Yaw end
+            t.K2_SetRelativeLocation = function(s, l) s.z = l.Z end; t.Deactivate = function(s) s.off = true end return t end
+        BOX = put("BP_LaboratoryCircuitBox_C", 100, 0, { ["CanInteract?"] = true, ParticleSystem = comp({}), Door = comp({}), Lever1 = comp({}), Lever2 = comp({}) })
+        LID = put("BP_LaboratoryCircuitBox_C", 700, 0, { ["CanInteract?"] = true, ["DoorClosed?"] = true, plays = 0 })
+        LID.Timeline = { Play = function() LID.plays = LID.plays + 1 end }
+        LAMP = { PointLight = { Intensity = 0 } }
+        STAIRS = put("BP_LaboratoryStairwellLightSwitch_C", 200, 0, { Lights = { LAMP }, presses = 0 })
+        STAIRS.Event_LightSwitch = function(self) self.presses = self.presses + 1; LAMP.PointLight.Intensity = LAMP.PointLight.Intensity > 0 and 0 or 1.5 end
+        LEVER = put("BP_Lever_C", 300, 0, { ["LeverToggled?"] = true })
+        LEVER.LeverMovement = { PlayFromStart = function() LEVER["LeverToggled?"] = false end, Reverse = function() LEVER["LeverToggled?"] = true end }
+        RADIO = put("BP_Radio_C", 400, 0, { Audio = { VolumeMultiplier = 0 } })
+        RADIO.Audio.SetVolumeMultiplier = function(self, v) self.VolumeMultiplier = v end
+        GATE = gate(1000)
+        doors = copy(1, "mirror.doors")
+        doors.init({}, %r, SESSION, function() return true end)
+        function run(s) for i = 1, math.floor(s * 5) do CLOCK = CLOCK + 0.2; doors.tick(0.2) end end
+    """
+    H, G = lua(), lua()
+    H.execute(FAKES + PLACE_FAKES + WORLD % "host")
+    # (before anybody is there: the gate raised, the box pulled, the lights on, the lever down, the radio on)
+    H.execute('GATE:Event_Door(); BOX["CanInteract?"] = false; STAIRS:Event_LightSwitch(); LEVER["LeverToggled?"] = false; '
+              'RADIO.Audio.VolumeMultiplier = 0.5; run(20)')
+    G.execute(FAKES + PLACE_FAKES + WORLD % "guest" + 'run(20)')
+    carry(H, 1, G, 1)
+    G.execute('run(10)')
+    check(G.eval('GATE["Open?"]') is False and G.eval('GATE.presses') == 1, "the gate the host raised before is up for the guest, pressed once")
+    check(G.eval('BOX["CanInteract?"]') is False and G.eval('BOX.Door.yaw') == 120 and G.eval('BOX.ParticleSystem.off') is True,
+          "the lab's circuit box is used up, its lid open")
+    check(G.eval('LEVER["LeverToggled?"]') is False, "the police station's lever is down")
+    # (both are off in the map, kit 2026-12-29)
+    check(G.eval('LAMP.PointLight.Intensity') == 1.5 and G.eval('STAIRS.presses') == 1, "the stairwell's lights are on, switched once")
+    check(G.eval('RADIO.Audio.VolumeMultiplier') == 0.5, "a radio that plays is heard")
+    check(G.eval('LID["DoorClosed?"]') is True and G.eval('LID.plays') == 0, "a box nobody touched stays shut")
+    H.execute('LID["DoorClosed?"] = false; STAIRS:Event_LightSwitch(); RADIO.Audio.VolumeMultiplier = 0; run(2)')
+    carry(H, 1, G, 1)
+    G.execute('run(10)')
+    check(G.eval('LAMP.PointLight.Intensity') == 0 and G.eval('STAIRS.presses') == 2, "the stairwell's lights go off here as well")
+    check(G.eval('RADIO.Audio.VolumeMultiplier') == 0, "a radio switched off falls silent here")
+    check(G.eval('LID["DoorClosed?"]') is False and G.eval('LID.plays') == 1 and G.eval('LID["CanInteract?"]') is True,
+          "a box whose lid was opened has it open here, its levers still to pull")
+    # the other way, and nothing is told back and forth
+    G.execute('OUT[1].doors = nil; run(20)')
+    check(G.eval('OUT[1].doors') is None, "what was made like the host's isn't told back")
+    G.execute('RADIO.Audio.VolumeMultiplier = 0.5; run(2)')
+    carry(G, 1, H, 1)
+    H.execute('run(5)')
+    check(H.eval('RADIO.Audio.VolumeMultiplier') == 0.5, "a guest switches it on: on at the host")
+    # kit 2026-12-29: a guest left and came back to a radio that was silent, though it had switched it on itself: what a
+    # guest did is in no list of the host's, and the host's may hold an older "open" for a gate the guest shut after
+    H.execute('IN_IT = true; SESSION.guest_in_world = function() return IN_IT end; run(2)')
+    G.execute('GATE:Event_Door(); run(2)')
+    carry(G, 1, H, 1)
+    H.execute('run(5)')
+    check(H.eval('GATE["Open?"]') is True, "(setup) the gate the host had raised is shut by the guest")
+    H.execute('IN_IT = false; run(2)')
+    left = H.eval('OUT[1].doors')
+    B = lua()
+    B.execute(FAKES + PLACE_FAKES + WORLD % "guest" + 'run(20); GATES = GATE.presses')
+    B.execute('IN[1].doors = ...; run(10)', left)   # (a new game gets the list as it is, whoever had it before)
+    check(B.eval('RADIO.Audio.VolumeMultiplier') == 0.5, "whoever comes back hears the radio it had switched on itself")
+    check(B.eval('GATE["Open?"]') is True and B.eval('GATE.presses') == 0, "...and the gate it had shut stays shut")
+    check(B.eval('LEVER["LeverToggled?"]') is False and B.eval('LID["DoorClosed?"]') is False, "...the rest stands as the host left it")
+    # its game counts its changes from 1 again: the first ones aren't taken for old news
+    H.execute('IN_IT = true; run(2)')
+    B.execute('RADIO.Audio.VolumeMultiplier = 0; run(2)')
+    carry(B, 1, H, 1)
+    H.execute('run(5)')
+    check(H.eval('RADIO.Audio.VolumeMultiplier') == 0, "what it switches after a restart of its game counts at the host")
+    # review 2026-12-29: the link is down for a while, the guest never left. Its list is still the whole one: a gate it
+    # raised and the host shut since came up again with its next change
+    B.execute('GATE:Event_Door(); run(2)')
+    carry(B, 1, H, 1)
+    H.execute('run(5); GATE:Event_Door(); run(2)')
+    carry(H, 1, B, 1)
+    B.execute('run(5)')
+    check(B.eval('GATE["Open?"]') is True and H.eval('GATE["Open?"]') is True, "(setup) raised by the guest, shut by the host")
+    H.execute('IN_IT = false; run(2)')
+    B.execute('STAIRS:Event_LightSwitch(); RADIO.Audio.VolumeMultiplier = 0.5; run(2)')
+    H.execute('IN_IT = true; run(2)')
+    carry(B, 1, H, 1)
+    carry(H, 1, B, 1)
+    H.execute('run(5)')
+    B.execute('run(5)')
+    check(H.eval('GATE["Open?"]') is True and B.eval('GATE["Open?"]') is True, "after a gap in the link the gate the host shut stays shut")
+    check(H.eval('RADIO.Audio.VolumeMultiplier') == 0.5 and B.eval('RADIO.Audio.VolumeMultiplier') == 0.5
+          and H.eval('LAMP.PointLight.Intensity') == B.eval('LAMP.PointLight.Intensity'),
+          "...and what the guest switched meanwhile is so in both games, not swapped (%s, %s; lights %s, %s)" % (
+              H.eval('RADIO.Audio.VolumeMultiplier'), B.eval('RADIO.Audio.VolumeMultiplier'),
+              H.eval('LAMP.PointLight.Intensity'), B.eval('LAMP.PointLight.Intensity')))
+    # a settlement comes later, with its gate
+    H.execute('NEW = gate(5000); for _, f in ipairs(CB.PrefabMaster_C) do f() end; run(4); NEW:Event_Door(); run(1)')
+    check("BP_BarrierGate_C@500,0,10 " in (H.eval('OUT[1].doors') or "") and H.eval('REWALKS') == 1,
+          "a gate that comes with a settlement is looked at within seconds (%s walk asked for)" % H.eval('REWALKS'))
+    # a second guest's copy of the module: told of the same camp, it asks for no walk of its own
+    H.execute('REWALKS = 0; local d2 = copy(2, "mirror.doors"); d2.init({}, "host", SESSION, function() return true end); '
+              'for i = 1, 100 do CLOCK = CLOCK + 0.2; doors.tick(0.2); d2.tick(0.2) end; LATER = gate(6000); LATER:Event_Door(); '
+              'for _, f in ipairs(CB.PrefabMaster_C) do f() end; '
+              'for i = 1, 25 do CLOCK = CLOCK + 0.2; doors.tick(0.2); d2.tick(0.2) end')
+    check(H.eval('REWALKS') == 1 and "BP_BarrierGate_C@600,0,10 " in (H.eval('OUT[1].doors') or "")
+          and "BP_BarrierGate_C@600,0,10 " in (H.eval('OUT[2].doors') or ""),
+          "...once for all guests of the host (%s walks), and each is told" % H.eval('REWALKS'))
 
 
 def a_guest_keeps_the_site_classes_its_failed_spawners_held():
@@ -14797,6 +17023,89 @@ WORLDSET_LUA = r"""
     function cmds() table.sort(CMDS); local s = table.concat(CMDS, ","); CMDS = {}; return s end
     function pend() local p = dif.pending(); return p and (p.slot .. " " .. p.loads) or "none" end
 """
+
+
+def its_own_notes_open_no_files_while_playing():
+    """DBG-20261223-009: a file the mod opens every few seconds is one an antivirus or a busy disk can hold, with the
+    game standing still meanwhile (kit 2026-12-29: these were left once the link went through memory)."""
+    print("its_own_notes_open_no_files_while_playing")
+    d, was = tempfile.mkdtemp(), os.getcwd()
+    states = []
+    try:
+        os.makedirs(os.path.join(d, "SurrounDead", "Saved", "Config", "Windows"))
+        with open(os.path.join(d, "SurrounDead", "Saved", "Config", "Windows", "UserSettings.ini"), "w") as f:
+            f.write("[Settings]\nDifficulty.TraderCurrencyAmount=1000\nDifficulty.XPMultiplier=1.5\n")
+        os.chdir(d)
+        count = ('OPENS = {}; local real = io.open; io.open = function(p, m) local n = p:match("[^\\\\/]+$"); '
+                 'OPENS[n] = (OPENS[n] or 0) + 1; return real(p, m) end')
+
+        def game_in_this_install():
+            L = lua()
+            L.execute(count)
+            L.execute('inst = require("mirror.instance"); FOUND = 0; function beat() inst.tick(2.0, function() FOUND = FOUND + 1 end) end')
+            states.append(L)
+            return L
+        with open("mirror_instance.txt", "w") as f:
+            f.write("1700000000123456 1700000000\n")     # (an earlier run's)
+        A = game_in_this_install()
+        A.execute('for _ = 1, 20 do beat() end')
+        check(A.eval('OPENS["mirror_instance.txt"]') == 1 and not os.path.exists("mirror_instance.txt.new"),
+              "is it running twice: 40 s open the file once (%s times)" % A.eval('OPENS["mirror_instance.txt"]'))
+        check(A.eval('inst.duplicate()') is False and A.eval('FOUND') == 0, "...one game alone is no duplicate")
+        B = game_in_this_install()
+        B.execute('beat()'); A.execute('beat()'); B.execute('beat()')
+        check(A.eval('inst.duplicate()') is True and B.eval('inst.duplicate()') is True and A.eval('FOUND') == 1 and B.eval('FOUND') == 1,
+              "...a second game of the same install: both see it, one message each")
+        os.chdir(was)
+
+        L = lua()
+        states.append(L)
+        L.execute(FAKES + WORLDSET_LUA.replace("DIR", repr(d)))
+        L.execute(count)
+        L.execute('ASKED = 0; local own_save = package.loaded["mirror.slotguard"].is_own; '
+                  'package.loaded["mirror.slotguard"].is_own = function(n) ASKED = ASKED + 1; return own_save(n) end')
+        check(L.eval('(dif.mine())') is None, "(no difficulty of mine on this PC yet)")
+        L.execute('own(1000, 1.5); SLOT = "New"; look(); look()')
+        check(L.eval('ASKED') == 2, "a new game that isn't saved yet: asked again until it is a save (%s)" % L.eval('ASKED'))
+        L.execute('OWN.New = true; ASKED = 0; for _ = 1, 20 do look() end')
+        check(L.eval('ASKED') == 1, "in my own save: its Player.sav is opened once, not every 5 s (%s)" % L.eval('ASKED'))
+        check(L.eval('select(2, dif.mine())') == "New", "...and my difficulty was kept, though the first look found none")
+        L.execute('SLOT = nil; look(); SLOT = "New"; look()')
+        check(L.eval('ASKED') == 2, "...loaded again: asked again (%s)" % L.eval('ASKED'))
+        L.execute('SLOT = "Other"; look()')
+        check(L.eval('ASKED') == 3 and L.eval('select(2, dif.mine())') == "New", "...a save that isn't mine is never taken for one")
+        G = lua()       # (the next start, as a guest)
+        states.append(G)
+        G.execute(FAKES + WORLDSET_LUA.replace("DIR", repr(d)))
+        G.execute(count)
+        G.execute('own(1000, 1.5); STATE, INW = "joined", true; for _ = 1, 20 do ws.follow(HOST, "Hosty") end')
+        check(G.eval('OPENS["mirror_my_difficulty.txt"]') == 1, "a guest in the host's world: my difficulty is read once (%s)"
+              % G.eval('OPENS["mirror_my_difficulty.txt"]'))
+        check(G.eval('(dif.mine())')["Difficulty.TraderCurrencyAmount"] == "1000", "...and it is mine, not the host's")
+
+        C = lua()
+        states.append(C)
+        C.execute('''
+            READS, COPIES, CUR = 0, 0, "MySave"
+            package.loaded["mirror.session"] = { saving = function() return false end, loading = function() return false end,
+                current_name = function() return CUR end }
+            package.loaded["mirror.slotguard"] = { is_coop = function(n) return n == "Coop_1" end, is_own = function() return true end,
+                has_character = function() return true end,
+                log_read = function() READS = READS + 1; return { step = "joined", coop = "Coop_1", own = "MySave" } end }
+            package.loaded["mirror.backups"] = { root = function() return "x" end, take_live = function() COPIES = COPIES + 1; return "f" end }
+            snap = require("mirror.charsnap"); snap.configure({ save = { live_backup_minutes = 5 } })
+            function play(s) for _ = 1, s do snap.tick(1.0) end end
+        ''')
+        C.execute('play(60)')
+        check(C.eval('READS') == 0 and C.eval('COPIES') == 0, "a host or solo player: the session file isn't read for a character copy (%s)" % C.eval('READS'))
+        C.execute('CUR = "Coop_1"; play(60)')
+        check(C.eval('COPIES') == 1, "...a guest's character is still copied (%s)" % C.eval('COPIES'))
+    finally:
+        os.chdir(was)
+        for S in states:        # (the kept file: its folder can go)
+            S.execute('inst, ws, dif = nil, nil, nil; for k in pairs(package.loaded) do if k:find("^mirror") then package.loaded[k] = nil end end; '
+                      'collectgarbage(); collectgarbage()')
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def coop_guest_runs_the_hosts_world_settings():
@@ -15317,7 +17626,11 @@ def settings_pages_cycle_save_and_follow_the_host():
             hr = require("mirror.hostrules"); ms = require("mirror.mysettings")
             hr.init(function() return ROLE end); ms.init(function() return ROLE end)
         ''', d.replace("\\", "/"))
-        check(L.eval('hr.my_value("itemclean")') == "off" and L.eval('hr.my_value("players")') == "4", "host rules start at their defaults")
+        check(L.eval('hr.my_value("itemclean")') == "off" and L.eval('hr.my_value("players")') == "6", "host rules start at their defaults")
+        seq = []
+        for _ in range(5):
+            L.execute('hr.toggle("players")'); seq.append(L.eval('hr.my_value("players")'))
+        check(seq == ["2", "3", "4", "5", "6"], "MAX PLAYERS cycles 2 to 6 (%s)" % seq)
         seq = []
         for _ in range(4):
             L.execute('hr.toggle("itemclean")'); seq.append(L.eval('hr.my_value("itemclean")'))
@@ -15345,6 +17658,19 @@ def settings_pages_cycle_save_and_follow_the_host():
         L.execute('ROLE = "host"; package.loaded["mirror.hostrules"] = nil; hr3 = require("mirror.hostrules"); hr3.init(function() return ROLE end)')
         check(L.eval('hr3.my_value("itemclean")') == "20" and L.eval('hr3.my_value("teleport")') == "on",
               "an old on/off settings file still loads (cleanup on = 20 min, new rules at defaults)")
+        # every file from before 6 players says "players 4", the default and the most there was: it means the most there
+        # is now; a 4 (or less) picked since stays
+        hf = os.path.join(d, "mirror_host_settings.txt")
+
+        def started_with(text):
+            with open(hf, "w") as f:
+                f.write(text)
+            L.execute('package.loaded["mirror.hostrules"] = nil; hr4 = require("mirror.hostrules"); hr4.init(function() return ROLE end)')
+            return L.eval('hr4.my_value("players")')
+        check(started_with("pvp on\nplayers 4\njoins ask\n") == "6" and L.eval('hr4.my_value("pvp")') == "on", "a file from before 6 players: 4 becomes 6")
+        check(started_with("pvp on\nplayers 3\njoins ask\n") == "3", "...a lower limit somebody chose stays")
+        L.execute('hr4.toggle("players")')
+        check(L.eval('hr4.my_value("players")') == "4" and started_with(open(hf).read()) == "4", "4 picked today is still 4 at the next start")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -15435,8 +17761,16 @@ def a_realm_plays_by_its_owners_rules():
             f.write("pvp off\ndebugmenu on\nplayers 4\n")
         L.execute('REALM = { id = "R5", owner = false, rules = "pvp on debugmenu off" }; hr.use_file(...)', rf.replace("\\", "/"))
         check(L.eval('hr.my_value("debugmenu")') == "off" and L.eval('hr.my_value("pvp")') == "on"
-              and L.eval('hr.my_value("players")') == "4",
+              and L.eval('hr.my_value("players")') == "6",   # (a file from before 6 players: its 4 was the most there was)
               "taking a Realm over: the owner's rules apply the moment its file is loaded, before any tick")
+        # a Realm's rules on the server from before 6 players, and an owner's 4 of today: read the same way, sent once
+        L.execute('REALM.rules = "pvp on debugmenu off players 4"; PUSHES = {}; hr.tick()')
+        check(L.eval('hr.my_value("players")') == "6" and L.eval("#PUSHES") == 0, "old rules on the server: their 4 is 6 as well")
+        L.execute('REALM.owner = true; for _ = 1, 3 do hr.toggle("players") end; LAST = PUSHES[#PUSHES].rules; '
+                  'for _, p in ipairs(PUSHES) do p.cb(true) end; REALM.rules = LAST; N = #PUSHES; hr.tick(); hr.tick()')
+        check(L.eval('hr.my_value("players")') == "4" and L.eval("#PUSHES") == L.eval("N"), "the owner's own 4 stays 4 and isn't sent again")
+        L.execute('REALM.owner = false; hr.use_file(...)', rf.replace("\\", "/"))
+        check(L.eval('hr.my_value("players")') == "4", "...also for the next host who takes the Realm over")
         check("debugmenu off" in open(rf).read(), "...and go into the Realm's file")
         L.execute('REALM = nil; hr.use_file(nil)')
         check(L.eval('hr.my_value("debugmenu") == file():match("debugmenu (%w+)") and hr.my_value("pvp") == file():match("pvp (%w+)")'),
@@ -15635,9 +17969,9 @@ def mods_switch_restart_and_match_the_host():
         shutil.rmtree(d, ignore_errors=True)
 
 
-for t in (fast_fire_asks_little_per_shot, own_lasers_run_once_a_frame_and_check_lit_ones_first, player_damage_reaches_the_other_game,drops_pickup_reaches_every_guest,drops_rejoin_pairs_the_saved_pickups, drops_pile_pickups_take_only_their_own_item, loose_magazine_picked_up_by_both_at_once_is_kept_once,corpse_looted_at_the_same_moment_keeps_one_copy,corpse_partial_takes_at_the_same_moment_keep_the_total,same_moment_container_takes_keep_one_copy, same_moment_partial_takes_keep_the_total, refused_put_in_taken_back_tells_the_host_nothing,one_take_fires_both_removed_hooks_and_is_sent_once, item_used_out_of_a_container_is_a_take, player_rip_in_a_container_is_a_take, bench_output_made_on_a_guest_reaches_the_host, ui_no_room_removal_is_not_a_take, lights_come_back_on_a_respawned_ghost, perf_run_puts_the_outer_step_back, fs_write_is_whole_or_old, utf8_cut_never_splits_a_character, crumb_keeps_the_last_64_steps,unanswered_join_keeps_the_friends_list, coop_tab_in_a_realm_has_nothing_of_it, bag_put_back_after_a_take_reaches_the_host, container_class_checks_are_cached, stacking_moves_reach_the_other_game, loot_take_for_a_container_the_host_lacks_is_kept, loot_kept_changes_outlast_the_session,car_trunks_go_by_the_cars_name, mods_switch_restart_and_match_the_host, loot_take_without_a_uid_pairing_finds_the_item, settings_pages_cycle_save_and_follow_the_host, handheld_radio_makes_voice_a_walkie, zombie_archetype_effects_reach_copies, group_split_host_decides_follow_and_ignores_followers, loot_open_shows_the_hosts_items_at_once, group_split_leader_and_follower_agree, vehicles_seat_four_players_by_slot, loot_asks_the_host_again_on_every_reopen, peers_give_every_player_their_own_copy, chat_and_voice_reach_every_player, reliable_events_survive_pauses_and_restarts, plain_events_skip_late_lines_and_bound_the_window, jig_probe_names_what_a_patch_removed, jig_price_follows_the_traders_table, find_by_id_reuses_the_object_it_found, tooltip_never_calls_into_null_objects, settlement_camps_follow_the_host, military_trader_follows_the_host, ice_cream_trader_follows_the_host, role_switch_reads_nothing_of_its_own_old_role, new_realm_character_gets_the_starting_kit, realm_takes_the_creators_difficulty, coop_guest_runs_the_hosts_world_settings, zombies_stop_at_arms_length, human_copies_hold_the_hosts_weapon, hounds_bark_when_they_come_for_you, airdrops_follow_the_host, event_sites_follow_the_host, a_guest_keeps_the_site_classes_its_failed_spawners_held, a_destroyed_sites_address_can_come_back_as_a_new_site, posepack_recovers_lost_packets, link_blob_comes_back_after_reset, a_player_in_the_game_menu_is_not_a_frozen_game, link_restart_puts_the_games_blobs_again, link_keeps_putting_the_hello, bridge_alive_reads_the_lobby_time_not_a_name, lobby_update_line_says_who_installs_it, update_popup_tells_a_launcher_install_to_use_the_launcher, menu_restarts_a_stopped_bridge_out_of_coop, clockmap_quiet_places_without_stats, util_game_loop_runs_on_the_game_thread_loop, util_null_objects_are_invalid,
+for t in (fast_fire_asks_little_per_shot, own_lasers_run_once_a_frame_and_check_lit_ones_first, player_damage_reaches_the_other_game,drops_pickup_reaches_every_guest,drops_rejoin_pairs_the_saved_pickups, drops_pile_pickups_take_only_their_own_item, loose_magazine_picked_up_by_both_at_once_is_kept_once,corpse_looted_at_the_same_moment_keeps_one_copy,the_hosts_looting_reaches_a_guest_when_the_first_guest_has_no_such_body,corpse_partial_takes_at_the_same_moment_keep_the_total,same_moment_container_takes_keep_one_copy, same_moment_partial_takes_keep_the_total, refused_put_in_taken_back_tells_the_host_nothing,one_take_fires_both_removed_hooks_and_is_sent_once, item_used_out_of_a_container_is_a_take, player_rip_in_a_container_is_a_take, bench_output_made_on_a_guest_reaches_the_host, ui_no_room_removal_is_not_a_take, lights_come_back_on_a_respawned_ghost, perf_run_puts_the_outer_step_back, fs_write_is_whole_or_old, utf8_cut_never_splits_a_character, crumb_keeps_the_last_64_steps,unanswered_join_keeps_the_friends_list, coop_tab_in_a_realm_has_nothing_of_it, bag_put_back_after_a_take_reaches_the_host, container_class_checks_are_cached, stacking_moves_reach_the_other_game, loot_take_for_a_container_the_host_lacks_is_kept, loot_kept_changes_outlast_the_session,car_trunks_go_by_the_cars_name, mods_switch_restart_and_match_the_host, loot_take_without_a_uid_pairing_finds_the_item, settings_pages_cycle_save_and_follow_the_host, handheld_radio_makes_voice_a_walkie, zombie_archetype_effects_reach_copies, group_split_host_decides_follow_and_ignores_followers, loot_open_shows_the_hosts_items_at_once, group_split_leader_and_follower_agree, vehicles_seat_four_players_by_slot, loot_asks_the_host_again_on_every_reopen, peers_give_every_player_their_own_copy, chat_and_voice_reach_every_player, reliable_events_survive_pauses_and_restarts, plain_events_skip_late_lines_and_bound_the_window, jig_probe_names_what_a_patch_removed, jig_price_follows_the_traders_table, find_by_id_reuses_the_object_it_found, tooltip_never_calls_into_null_objects, settlement_camps_follow_the_host, military_trader_follows_the_host, ice_cream_trader_follows_the_host, role_switch_reads_nothing_of_its_own_old_role, new_realm_character_gets_the_starting_kit, realm_takes_the_creators_difficulty, its_own_notes_open_no_files_while_playing, coop_guest_runs_the_hosts_world_settings, zombies_stop_at_arms_length, human_copies_hold_the_hosts_weapon, hounds_bark_when_they_come_for_you, airdrops_follow_the_host, event_sites_follow_the_host, a_guest_keeps_the_site_classes_its_failed_spawners_held, a_destroyed_sites_address_can_come_back_as_a_new_site, posepack_recovers_lost_packets, link_blob_comes_back_after_reset, a_player_in_the_game_menu_is_not_a_frozen_game, link_restart_puts_the_games_blobs_again, link_keeps_putting_the_hello, bridge_alive_reads_the_lobby_time_not_a_name, lobby_update_line_says_who_installs_it, update_popup_tells_a_launcher_install_to_use_the_launcher, menu_restarts_a_stopped_bridge_out_of_coop, clockmap_quiet_places_without_stats, util_game_loop_runs_on_the_game_thread_loop, util_null_objects_are_invalid,
           jig_stats_copy_the_asset_defaults, weapon_slots_get_their_stats, tactical_reads_only_lights_the_class_has, host_rules_and_mod_list_survive_a_full_disk,
-          vehicles_keep_this_worlds_fuel, car_dashboard_follows_the_tank, car_horn_reaches_the_other_game, raiders_can_hit_the_guests_ghost, harvest_uses_up_nodes_once, zombie_spawn_pins_hold_or_refuse,
+          a_car_a_guest_buys_is_everyones, vehicles_keep_this_worlds_fuel, car_dashboard_follows_the_tank, car_horn_reaches_the_other_game, raiders_can_hit_the_guests_ghost, harvest_uses_up_nodes_once, zombie_spawn_pins_hold_or_refuse,
           zombie_copies_take_the_hosts_look,
           copy_deaths_and_removals_wait_for_the_animation_gate,
           animgate_runs_waiting_calls_once_animation_is_on_the_game_thread,
@@ -15667,17 +18001,31 @@ for t in (fast_fire_asks_little_per_shot, own_lasers_run_once_a_frame_and_check_
           loot_first_open_never_undoes_a_take_the_host_has_not_acked, loot_first_open_takes_over_an_older_list_without_takes,
           twin_compartments_are_merged_into_one, the_body_limit_removes_the_oldest_bodies_on_both_screens,
           a_put_into_an_item_in_a_container_lands_in_that_item, a_guest_move_between_two_containers_reaches_the_host,
+          items_that_left_inside_a_bag_can_be_put_away_again,
+          a_part_taken_out_of_a_bag_just_put_in_is_not_doubled,
+          a_host_of_six_does_shared_work_once, the_container_list_is_made_once_for_all_guests, a_bed_named_by_the_host_reaches_every_guest,
+          two_guests_taking_one_bag_lose_no_other_bag, a_stopped_loot_copy_keeps_nothing,
+          an_item_repaired_in_a_container_stays_repaired, a_take_out_of_a_bag_in_a_container_is_matched_by_kind,
+          a_put_into_a_container_just_refilled_finds_room,
+          water_purified_in_a_container_reaches_the_host, a_put_in_the_host_refused_goes_back_to_the_bag,
           rounds_dropped_onto_a_magazine_in_a_container_reach_the_host,
+          loot_a_guests_own_roll_is_never_shown, the_host_answers_for_containers_in_its_menu,
           a_moved_build_is_sent_as_a_move_not_a_new_piece, a_build_removed_long_after_the_other_games_removal_is_told,
-          ue4ss_out_parameter_tables_are_let_go):
+          ue4ss_out_parameter_tables_are_let_go,
+          blasts_and_rocks_end_with_three_players, what_already_runs_reaches_whoever_joins_later, rolled_things_follow_the_host, places_are_the_same_for_everyone,
+          doors_opened_before_somebody_joined_stand_open_for_them):
     # (test-sync.py <part of a name> ...: only those)
     if len(sys.argv) > 1 and not any(a in t.__name__ for a in sys.argv[1:]):
         continue
+    ran.append(t)
     try:
         t()
     except Exception as e:
         failed += 1
         print("  FAIL %s raised %s" % (t.__name__, e))
+if not ran:
+    failed += 1
+    print("  FAIL no test in the list above has that name")
 print()
 print("ALL PASSED" if failed == 0 else "%d FAILED" % failed)
 sys.exit(1 if failed else 0)

@@ -33,14 +33,15 @@ jobs:
           New-Item -ItemType Directory -Force ci-bridge | Out-Null
           & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /warn:4 /optimize+ /platform:x64 /target:exe /out:ci-bridge\SurrounSyncBridge.exe `
             /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.VisualBasic.dll /r:System.Web.Extensions.dll `
-            bridge\SurrounSyncBridge.cs bridge\Common.cs bridge\Diagnose.cs bridge\Realms.cs $rt
+            bridge\SurrounSyncBridge.cs bridge\Common.cs bridge\Diagnose.cs bridge\Realms.cs bridge\MemLink.cs $rt
           if ($LASTEXITCODE -ne 0) { throw "csc failed" }
       - name: Tests
         shell: pwsh
         run: |
           $failed = @()
           foreach ($t in 'test-sync', 'test-saves', 'test-journal-ui', 'test-quickchat', 'test-realm-lua', 'test-takeover', 'test-setup', 'test-report',
-                         'test-bridge', 'test-bridge-4p', 'test-link-e2e', 'test-realms', 'test-sessionwatch') {
+                         'test-bridge', 'test-bridge-4p', 'test-bridge-6p', 'test-link-e2e', 'test-link-mem', 'test-realms', 'test-sessionwatch',
+                         'test-friendarrow') {
             Write-Host "== $t"
             python tools/$t.py
             if ($LASTEXITCODE -ne 0) { $failed += $t }

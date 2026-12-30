@@ -249,19 +249,27 @@ end
 -- Drops from a container or of part of a stack never reach the player's OnItemDropped: the game tells the
 -- container instead, or nobody. Every drop path fills the spawned pickup with SetPickupContainerData and then
 -- returns from the drop request, so pickups filled during a drop request are this player's drops.
+-- "In this frame" by the game's frames too: a guest's copy stopped when they left hears these hooks but has no tick, its
+-- own clock stands, and every pickup made in the world since counted as this frame's (2026-12-29).
+local function this_moment(e) return e.at == now and e.f == util.frame() end
+local function noted(list, actor)
+    if list[1] and not this_moment(list[1]) then list = {} end
+    list[#list + 1] = { actor = actor, at = now, f = util.frame() }
+    return list
+end
 local filled = {}
 local function on_filled(self)
     local comp = util.obj(self)
     if not comp then return end
     local owner
     pcall(function() owner = comp:GetOwner() end)
-    if util.valid(owner) then filled[#filled + 1] = { actor = owner, at = now } end
+    if util.valid(owner) then filled = noted(filled, owner) end
 end
 local function on_drop_request(item_uid)
     local list = filled
     filled = {}
     for _, f in ipairs(list) do
-        if f.at == now then
+        if this_moment(f) then
             if item_uid then carry_name(item_uid, f.actor) end
             send_drop(f.actor)
         end
@@ -278,13 +286,13 @@ local function on_pickup_begin(self)
     if not comp then return end
     local owner
     pcall(function() owner = comp:GetOwner() end)
-    if util.valid(owner) then begun[#begun + 1] = { actor = owner, at = now } end
+    if util.valid(owner) then begun = noted(begun, owner) end
 end
 local function on_rewards()
     if not shared() then return end
     local n = 0
     for _, b in ipairs(begun) do
-        if b.at == now then
+        if this_moment(b) then
             n = n + 1
             rewards[#rewards + 1] = { actor = b.actor, at = now + 0.5 }
         end

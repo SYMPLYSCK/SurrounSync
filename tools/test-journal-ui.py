@@ -328,6 +328,69 @@ def realms_page():
     check(errors(L) == [], "no errors at the end: %s" % errors(L))
 
 
+def kick_rows_for_a_full_game():
+    """six players: the host can remove any of its five guests, on both pages"""
+    print("kick_rows_for_a_full_game")
+    five = ", ".join('{ id = "%d", name = "%s" }' % (1002 + i, n) for i, n in
+                     enumerate(("Ann", "Bob", "A name of thirty two characters", "Dee", "Eve")))
+    L = make(True)
+    L.execute("""
+        function CELLS()    -- the KICK buttons a player can see: { button, name beside it }
+            local out = {}
+            for _, o in ipairs(ALL) do
+                if o.wname and o.wname:find("SurrounSync_GuestCell_", 1, true) == 1 and SHOWN(o) then
+                    for _, row in ipairs(ALL) do
+                        if row.wname and row.wname:find("SurrounSync_Guest_", 1, true) == 1 and SHOWN(row) then
+                            for _, k in ipairs(row.kids) do
+                                if k == o then out[#out + 1] = { b = o.kids[2], name = o.kids[1].props.SetText[1], line = row.wname } end
+                            end
+                        end
+                    end
+                end
+            end
+            return out
+        end
+        for _, o in ipairs(ALL) do if o.cls == "/Script/UMG.Button" and LABEL(o) == "CO-OP" then CTAB = o end end
+    """)
+    L.execute("if CTAB then CLICK(CTAB) end; COOP.guests = { %s }; COOP.hosting = true; TICK(6)" % five)
+    names = [c["name"] for c in L.eval("CELLS()").values()]
+    check(names == ["Ann", "Bob", "A name of t.", "Dee", "Eve"], "CO-OP: five guests, each with KICK, long names cut (%s)" % names)
+    check(len({c["line"] for c in L.eval("CELLS()").values()}) == 3, "...on three lines")
+    L.execute("CLICK(CELLS()[4].b); TICK(6)")
+    check(L.eval('LAST_ACT("kick")') is None and L.eval("LABEL(CELLS()[4].b)") == "SURE?", "the first press only asks")
+    L.execute("CLICK(CELLS()[4].b)")
+    k = L.eval('LAST_ACT("kick")')
+    check(k is not None and k[2] == "1005", "the second removes the player shown there (%s)" % (k and k[2]))
+    # up to three: one a line, whole names, and each button still means the name beside it
+    L.execute("ACTS = {}; table.remove(COOP.guests, 1); table.remove(COOP.guests, 1); TICK(60)")
+    cells = list(L.eval("CELLS()").values())
+    check([c["name"] for c in cells] == ["A name of thirty two characters", "Dee", "Eve"] and len({c["line"] for c in cells}) == 3,
+          "three guests: one a line with their whole names (%s)" % [c["name"] for c in cells])
+    L.execute("CLICK(CELLS()[2].b); TICK(6); CLICK(CELLS()[2].b)")
+    k = L.eval('LAST_ACT("kick")')
+    check(k is not None and k[2] == "1005", "...KICK beside Dee removes Dee (%s)" % (k and k[2]))
+    # the REALMS page
+    L.execute('''for _, o in ipairs(ALL) do if o.cls == "/Script/UMG.Button" and LABEL(o) == "REALMS" then TAB = o end end
+        CLICK(TAB); ACTS = {}; COOP.guests = { %s }
+        MODEL = { service = "on", free = false, hosting = true, rows = {}, current = { id = "7K2M9P4Q1Z", name = "Our Farm", code = "R-1" } }
+        TICK(6)''' % five)
+    got = L.eval('(function() local n = 0; for _, s in ipairs({ "Ann", "Bob", "A name.", "Dee", "Eve" }) do local b = BUTTON(s); '
+                 'if b and SHOWN(b) then n = n + 1 end end; return n end)()')
+    check(got == 5, "REALMS: five guests, a button each (%s)" % got)
+    L.execute('CLICK(BUTTON("Eve")); TICK(6); CLICK(BUTTON("SURE?"))')
+    k = L.eval('LAST_ACT("kick")')
+    check(k is not None and k[2] == "1006", "...the fifth can be removed (%s)" % (k and k[2]))
+    # names that start the same (kit 2026-12-29: "Test-g." five times): their ends tell them apart, on both pages
+    L.execute("""COOP.guests = {}; for i, n in ipairs({ "Survivor_One", "Survivor_Two", "Zed", "Survivor_with_a_long_name_1", "Survivor_with_a_long_name_2" }) do
+        COOP.guests[i] = { id = tostring(1001 + i), name = n } end; TICK(60)""")
+    shown = [s for s in ("Sur.One", "Sur.Two", "Zed", "Sur.e_1", "Sur.e_2") if L.eval('BUTTON("%s") ~= nil and SHOWN(BUTTON("%s"))' % (s, s))]
+    check(len(shown) == 5, "REALMS: names that start the same are told apart by their ends (%s)" % shown)
+    L.execute("CLICK(CTAB); TICK(6)")
+    names = [c["name"] for c in L.eval("CELLS()").values()]
+    check(names == ["Survivor_One", "Survivor_Two", "Zed", "Survivor.e_1", "Survivor.e_2"], "CO-OP: so are they there (%s)" % names)
+    check(errors(L) == [], "no errors: %s" % errors(L))
+
+
 def realms_paging():
     print("realms_paging")
     L = make(True)
@@ -383,6 +446,48 @@ def realms_remove_button():
     check(errors(L) == [], "no errors: %s" % errors(L))
 
 
+def realms_verify():
+    # DBG-20261227-002: VERIFY WITH STEAM by the invite code box; OPEN IN BROWSER and CANCEL only while it waits
+    print("realms_verify")
+    L = make(True)
+    L.execute('''VERIFY = { on = false, calls = {} }
+        local function did(x) VERIFY.calls[#VERIFY.calls + 1] = x end
+        package.loaded["mirror.realmmembers"] = {
+            verifying = function() return VERIFY.on end,
+            verify = function() did("verify"); VERIFY.on = true end,
+            verify_browser = function() did("browser") end,
+            verify_cancel = function() did("cancel"); VERIFY.on = false end }
+        MODEL = { service = "on", free = true, rows = {} }''')
+    L.execute('for _, o in ipairs(ALL) do if o.cls == "/Script/UMG.Button" and LABEL(o) == "REALMS" then TAB = o end end')
+    L.execute('CLICK(TAB); TICK(6)')
+    shown = lambda: tuple(L.eval('SHOWN(BUTTON("%s"))' % b) for b in ("VERIFY WITH STEAM", "OPEN IN BROWSER"))
+    cancel = lambda: L.eval('SHOWN(BUTTON("CANCEL", CN))')
+    # (the REALMS card has a CANCEL too: this one is the button next to OPEN IN BROWSER)
+    L.execute('''local n = 0
+        for _, o in ipairs(ALL) do
+            if o.cls == "/Script/UMG.Button" and LABEL(o) == "CANCEL" then
+                n = n + 1
+                if o.__id > BUTTON("OPEN IN BROWSER").__id and not CN then CN = n end
+            end
+        end''')
+    check(shown() == (True, False) and cancel() is False, "idle: VERIFY WITH STEAM alone %s %s" % (shown(), cancel()))
+    check(L.eval('TEXT_SHOWN("Paste an invite code or your Realm key. Lost a Realm on this PC? Sign in through Steam and it comes back.")')
+          is True, "one line says what it does")
+    L.execute('CLICK(BUTTON("VERIFY WITH STEAM")); TICK(6)')
+    check(L.eval('VERIFY.calls[1]') == "verify", "the button starts it")
+    check(shown() == (False, True) and cancel() is True, "waiting: OPEN IN BROWSER and CANCEL instead %s %s" % (shown(), cancel()))
+    L.execute('CLICK(BUTTON("OPEN IN BROWSER"))')
+    check(L.eval('VERIFY.calls[2]') == "browser", "OPEN IN BROWSER")
+    L.execute('CLICK(BUTTON("CANCEL", CN)); TICK(6)')
+    check(L.eval('VERIFY.calls[3]') == "cancel" and shown() == (True, False) and cancel() is False,
+          "CANCEL stops it, the button is back")
+    check(L.eval('#VERIFY.calls') == 3 and L.eval('LAST_ACT("cancel_join")') is None and L.eval('LAST_ACT("realm_cancel")') is None,
+          "...and no other CANCEL ran")
+    L.execute('MODEL.service = nil; TICK(6)')
+    check(L.eval('SHOWN(BUTTON("VERIFY WITH STEAM"))') is False, "hidden with no Realm server")
+    check(errors(L) == [], "no errors: %s" % errors(L))
+
+
 def built_when_first_opened():
     # kit 2026-11-11: the build took 47-53 ms and ran three times around one join; it waits for the handbook now
     print("built_when_first_opened")
@@ -399,8 +504,8 @@ def built_when_first_opened():
     check(errors(L) == [], "no warnings (%s)" % errors(L))
 
 
-for t in (realms_off_keeps_mods, realms_page, realms_paging, world_reset_inside_a_call, realms_remove_button,
-          built_when_first_opened):
+for t in (realms_off_keeps_mods, realms_page, kick_rows_for_a_full_game, realms_paging, world_reset_inside_a_call, realms_remove_button,
+          realms_verify, built_when_first_opened):
     t()
 print()
 print("%d failure(s)" % len(fails))

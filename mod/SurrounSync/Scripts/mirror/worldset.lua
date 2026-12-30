@@ -40,10 +40,15 @@ end
 local function snapshot() return difficulty.snapshot(names()) end
 
 -- the own save this world is (nil: loading, a co-op slot, no player yet)
+-- (is_own opens the slot's Player.sav, which the game may just have written: asked until it is one, then not again while
+-- that world runs)
+local known_own = nil
 local function own_world()
     local slot = session().world_save()
-    if slot and util.valid(game.player()) and slotguard.is_own(slot) then return slot end
-    return nil
+    if slot ~= known_own then known_own = nil end
+    if not slot or not util.valid(game.player()) then return nil end
+    if not known_own and slotguard.is_own(slot) then known_own = slot end
+    return known_own
 end
 
 local look_in = 0.0

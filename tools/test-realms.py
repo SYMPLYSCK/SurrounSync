@@ -14,10 +14,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BACKEND = os.path.join(REPO, "realms-backend")
@@ -36,6 +39,9 @@ def free_port():
 PORT_API, PORT_NET = int(os.environ.get("REALMS_TEST_PORT") or free_port()), free_port()
 URL = "http://127.0.0.1:%d" % PORT_API
 MOTD_TOKEN = "test-motd-token-0123456789abcdefghijklmnop"
+# Steam's side of VERIFY WITH STEAM is a stand-in here: the server asks it, never Steam
+PORT_STEAM = free_port()
+STEAM_ASKED = []
 failures = []
 
 
@@ -63,13 +69,14 @@ class B:
         self.name, self.test_id, self.extra = name, test_id, extra or []
         self.dir = tempfile.mkdtemp(prefix="realms_%s_" % name)
         self.proc = None
+        self.env = {}
 
     def start(self):
         args = [EXE, "--role", "auto", "--dir", self.dir, "--test-net", str(PORT_NET), "--no-game-check",
                 "--test-id", str(self.test_id), "--realms-url", URL, "--motd-every", "1"] + self.extra
         if os.path.exists(os.path.join(self.dir, "mirror_realms.txt")):
             os.remove(os.path.join(self.dir, "mirror_realms.txt"))
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, **self.env))
         check(wait_for(lambda: os.path.exists(os.path.join(self.dir, "mirror_realms.txt"))) is not None,
               "%s: bridge writes mirror_realms.txt" % self.name)
 
@@ -142,7 +149,8 @@ def start_backend():
     out = open(out_path, "w", encoding="utf-8", errors="replace")
     # (no --ip 127.0.0.1: with it the local server answered every Realm request with "not a Realm code")
     p = subprocess.Popen([npx, "wrangler", "dev", "--local", "--port", str(PORT_API), "--persist-to",
-                          ".wrangler/test-state", "--var", "LEASE_SECONDS:3", "--var", "MOTD_TOKEN:" + MOTD_TOKEN], cwd=BACKEND,
+                          ".wrangler/test-state", "--var", "LEASE_SECONDS:3", "--var", "MOTD_TOKEN:" + MOTD_TOKEN,
+                          "--var", "STEAM_OPENID_URL:http://127.0.0.1:%d/openid/login" % PORT_STEAM], cwd=BACKEND,
                          stdout=out, stderr=subprocess.STDOUT)
 
     def up():
@@ -396,6 +404,238 @@ def presence_checks(e):
     e.stop()
 
 
+class FakeSteam(BaseHTTPRequestHandler):
+    """check_authentication as Steam answers it; an answer signed "forged" isn't one of its own."""
+    def do_POST(self):
+        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers.get("content-length") or 0)).decode(),
+                                           keep_blank_values=True))
+        STEAM_ASKED.append(form)
+        body = ("ns:http://specs.openid.net/auth/2.0\nis_valid:%s\n"
+                % ("false" if form.get("openid.sig") == "forged" else "true")).encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def tcp(host, port, data, secs=8.0):
+    """What comes back for these bytes; None = nothing listens there."""
+    try:
+        s = socket.create_connection((host, port), timeout=secs)
+    except OSError:
+        return None
+    out = b""
+    with s:
+        try:
+            s.sendall(data)
+            while True:
+                c = s.recv(65536)
+                if not c:
+                    break
+                out += c
+        except OSError:
+            pass
+    return out
+
+
+def clear_limits():
+    # (every bridge here is one address to the server: 5 creates a day, 6 sign-ins an hour)
+    r = subprocess.run([shutil.which("npx") or shutil.which("npx.cmd"), "wrangler", "d1", "execute", "surrounsync-realms",
+                        "--local", "--persist-to", ".wrangler/test-state", "--command", "DELETE FROM hits"], cwd=BACKEND,
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    check(r.returncode == 0, "(setup) the per-address limits of the checks above are cleared")
+
+
+def recover_checks(h):
+    # a player report 2026-12-26: an owner whose member.key was gone could never get back in (DBG-20261227-002).
+    # VERIFY WITH STEAM: the bridge waits on loopback for Steam's answer (no Steam and no browser here: what it would
+    # open goes to a file), the server checks the answer with the stand-in Steam, the bridge saves the new keys
+    clear_limits()
+    opened_dir = tempfile.mkdtemp(prefix="realms_opened_")
+    opened = os.path.join(opened_dir, "opened.txt")
+    me = str(76561197960265728 + h.test_id)
+    h.env = {"SURROUNSYNC_TEST_OPEN": opened}
+    h.start()
+
+    def addresses():
+        try:
+            with open(opened, encoding="utf-8") as f:
+                return f.read().split()
+        except OSError:
+            return []
+
+    def recover_line():
+        rows = h.lines("recover")
+        return rows[0] if rows else None
+
+    def outcome():
+        return wait_for(lambda: (recover_line() or ["waiting"])[0] != "waiting" and recover_line(), 30) or ["none"]
+
+    def key_of():
+        try:
+            with open(os.path.join(h.realm_dir(rid), "member.key"), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def status(key, realm=None):
+        return http("GET", "/realms/" + (realm or rid), auth=key)
+
+    def sign_in():
+        """RECOVER: (reply, the address opened, its query, port, return path, state)"""
+        n = len(addresses())
+        reply = h.cmd("recover")
+        got = addresses()[n:]
+        address = got[0] if got else ""
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(address[len("steam://openurl/"):]).query))
+        back = urllib.parse.urlsplit(q.get("openid.return_to", "http://localhost:1/x/y"))
+        return reply, address, q, back.port, back.path, back.path.rsplit("/", 1)[-1]
+
+    def answer(steam, sig="c2ln+bmF0/dXJl="):
+        claimed = "https://steamcommunity.com/openid/id/" + steam
+        return {"openid.ns": "http://specs.openid.net/auth/2.0", "openid.mode": "id_res",
+                "openid.op_endpoint": "https://steamcommunity.com/openid/login", "openid.claimed_id": claimed,
+                "openid.identity": claimed, "openid.return_to": None,
+                "openid.response_nonce": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "a b+c",
+                "openid.assoc_handle": "1234567890",
+                "openid.signed": "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle",
+                "openid.sig": sig}
+
+    def request(port, path, openid, host="127.0.0.1", method="GET"):
+        openid["openid.return_to"] = "http://localhost:%d%s" % (port, path)
+        line = "%s %s?%s HTTP/1.1\r\nHost: localhost:%d\r\n\r\n" % (method, path, urllib.parse.urlencode(openid), port)
+        return tcp(host, port, line.encode())
+
+    check(h.cmd("recover browser").startswith("fail no_recovery"), "no sign-in waiting: nothing to open in the browser")
+    check(h.cmd("recover nonsense").startswith("fail bad_input"), "recover takes browser or cancel only")
+
+    # the player owns one Realm whose key is lost here and one whose key still works
+    r = h.cmd("create Lost World")
+    rid = r.split(" ")[1] if r.startswith("ok ") else "0000000000"
+    r = h.cmd("create Kept World")
+    kept = r.split(" ")[1] if r.startswith("ok ") else "0000000000"
+    world = {"Level.sav": b"EMSH" + os.urandom(3000), "General.sav": b"EMSH" + b"g" * 100}
+    write_world(os.path.join(h.realm_dir(rid), "up"), world)
+    check(h.cmd("claim " + rid) == "ok won 0" and h.cmd("upload %s 1" % rid).startswith("ok 1 ") and h.cmd("release " + rid) == "ok",
+          "(setup) H's Realm has a world")
+    with open(os.path.join(h.realm_dir(kept), "member.key"), encoding="utf-8") as f:
+        kept_key = f.read().strip()
+    old = key_of()
+    os.remove(os.path.join(h.realm_dir(rid), "member.key"))
+    h.cmd("list")
+    check([l[0] for l in h.lines("realm")] == [kept], "(setup) with its key gone the Realm is off H's list")
+
+    r, address, q, port1, path1, state1 = sign_in()
+    check(r == "ok waiting" and (recover_line() or [""])[0] == "waiting", "recover answers at once, the sign-in waiting: " + r)
+    check(address.startswith("steam://openurl/https://steamcommunity.com/openid/login?"), "Steam's sign-in opens in the Steam client")
+    home = "http://localhost:%s" % port1
+    any_id = "http://specs.openid.net/auth/2.0/identifier_select"
+    check(q.get("openid.mode") == "checkid_setup" and q.get("openid.ns") == "http://specs.openid.net/auth/2.0"
+          and q.get("openid.claimed_id") == any_id and q.get("openid.identity") == any_id and q.get("openid.realm") == home
+          and q.get("openid.return_to") == home + path1 and path1.startswith("/surrounsync/") and len(state1) == 32,
+          "an OpenID 2.0 sign-in that comes back to this PC: %s" % sorted(q))
+    # a new one stops the old
+    r, address, q, port, path, state = sign_in()
+    check(r == "ok waiting" and state != state1, "a second recover starts a new sign-in")
+    check(wait_for(lambda: tcp("127.0.0.1", port1, b"x\r\n\r\n", 3) is None, 6), "...and the old one's port is closed")
+    check(h.cmd("recover browser") == "ok waiting" and addresses()[-1] == address[len("steam://openurl/"):],
+          "recover browser opens the same sign-in in the browser")
+
+    for host in ("127.0.0.1", "::1"):
+        check((tcp(host, port, b"GET / HTTP/1.1\r\n\r\n") or b"").startswith(b"HTTP/1.1 404"), "listening on %s: anything else gets 404" % host)
+    lan = socket.gethostbyname(socket.gethostname())
+    if not lan.startswith("127."):
+        check(tcp(lan, port, b"GET / HTTP/1.1\r\n\r\n", 3) is None, "not listening on the network (this PC's LAN address)")
+    check(path == "/surrounsync/127.0.0.1:%d/%s" % (PORT_API, state), "the return address names the Realms server it is for: " + path[:40])
+    other_path = path[:-32] + "A" * 32
+    for what, got in (("another state", request(port, other_path, answer(me))),
+                      ("a POST", request(port, path, answer(me), method="POST")),
+                      ("no openid parameters", tcp("127.0.0.1", port, ("GET %s HTTP/1.1\r\n\r\n" % path).encode())),
+                      ("a parameter twice", tcp("127.0.0.1", port, ("GET %s?openid.mode=a&openid.mode=b HTTP/1.1\r\n\r\n" % path).encode()))):
+        check((got or b"").startswith(b"HTTP/1.1 404"), "refused with a 404: %s" % what)
+    got = tcp("127.0.0.1", port, ("GET %s?openid.mode=id_res HTTP/1.1\r\nX: " % path).encode() + b"a" * 20000)
+    check(b"200 OK" not in (got or b""), "an oversized request is dropped")
+    check((recover_line() or [""])[0] == "waiting" and not STEAM_ASKED, "...and none of them changed anything")
+
+    idle = socket.create_connection(("127.0.0.1", port), timeout=5)   # (a browser's spare connection)
+    sent = answer(me)
+    t0 = time.time()
+    page = request(port, path, sent, host="::1") or b""
+    idle.close()
+    check(page.startswith(b"HTTP/1.1 200 OK") and b"go back to the game" in page and time.time() - t0 < 4,
+          "Steam's answer is taken, past a silent connection, with a page that says to go back: %r" % page[:80])
+    got = outcome()
+    check(got[:2] == ["done", "1"] and " ".join(got[2:]) == "", "done: 1 Realm back: %s" % got)
+    new = key_of()
+    check(new is not None and new != old and new.split(":")[0] == old.split(":")[0], "a new key is saved, for the same member")
+    st, body = status(new)
+    check(st == 200 and json.loads(body)["you"]["role"] == "owner", "...it opens the Realm as its owner: %d" % st)
+    check(status(old)[0] == 403, "...and the old key is refused")
+    check(status(kept_key, kept)[0] == 200, "the Realm whose key worked here kept it")
+    want = dict(sent, **{"openid.mode": "check_authentication"})
+    check(STEAM_ASKED == [want], "Steam was asked once, about exactly that answer: %s" % [sorted(x) for x in STEAM_ASKED])
+    check(h.cmd("download " + rid) == "ok 1 2", "the world is there to download")
+    check(wait_for(lambda: request(port, path, answer(me)) is None, 6), "the port is closed after the one answer")
+    files = []
+    for root, _, names in os.walk(h.dir):
+        for n in names:
+            with open(os.path.join(root, n), encoding="utf-8", errors="replace") as f:
+                files.append((n, f.read()))
+    leaked = [(n, what) for n, text in files for what in (state, state1, sent["openid.sig"], "openid.", new.split(":")[1])
+              if what in text and not (n.startswith("member.key") and what == new.split(":")[1])]
+    check(not leaked, "no state, Steam answer or key in any file or log the bridge writes: %s" % [x[0] for x in leaked])
+
+    # another account signed in (the browser's): refused before the server hears of it, so nobody's keys change
+    body = json.dumps({"name": "Theirs", "steam_id": "76561199999999999", "player_name": "Other", "format": 1,
+                       "protocol": 58, "mod_version": "1.0.0", "game_build": "123"}).encode()
+    req = urllib.request.Request(URL + "/v1/realms", data=body, method="POST", headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        theirs = json.loads(resp.read())
+    n = len(STEAM_ASKED)
+    r, address, q, port, path, state = sign_in()
+    request(port, path, answer("76561199999999999"))
+    got = outcome()
+    check(got[:2] == ["failed", "other_account"], "another Steam account: %s" % got[:2])
+    check(status(theirs["member_id"] + ":" + theirs["key"], theirs["realm_id"])[0] == 200 and len(STEAM_ASKED) == n
+          and not os.path.exists(h.realm_dir(theirs["realm_id"])), "...its keys untouched and nothing of it saved")
+
+    r, address, q, port, path, state = sign_in()
+    request(port, path, answer(me, sig="forged"))
+    got = outcome()
+    check(got[:2] == ["failed", "not_verified"] and key_of() == new and status(new)[0] == 200,
+          "an answer Steam didn't sign: %s, the key as it was" % got[:2])
+
+    # hosting on another PC with the old key: that session is left alone
+    os.remove(os.path.join(h.realm_dir(rid), "member.key"))
+    r, address, q, port, path, state = sign_in()
+    st, _ = http("POST", "/realms/%s/lease" % rid, auth=new, raw=json.dumps({"steam_id": me, "name": "Me"}).encode())
+    request(port, path, answer(me))
+    got = outcome()
+    check(st == 200 and got[:2] == ["done", "0"] and " ".join(got[2:]) == "Lost World", "hosted elsewhere right now: %s" % got)
+    check(key_of() is None and status(new)[0] == 200, "...no key replaced")
+
+    r, address, q, port, path, state = sign_in()
+    check(h.cmd("recover cancel") == "ok" and recover_line() is None, "recover cancel: the sign-in is gone")
+    check(wait_for(lambda: request(port, path, answer(me)) is None, 6), "...its port closed")
+
+    r = h.cmd("recover")
+    check(r.startswith("fail slow_down") and recover_line() is None, "a seventh sign-in in an hour: refused, said so: " + r)
+
+    clear_limits()
+    h.stop()
+    h.env["SURROUNSYNC_TEST_SIGNIN_MS"] = "1500"
+    h.start()
+    r, address, q, port, path, state = sign_in()
+    got = outcome()
+    check(r == "ok waiting" and got[:2] == ["failed", "timeout"], "nobody signed in: the sign-in times out: %s %s" % (r, got[:2]))
+    check(wait_for(lambda: request(port, path, answer(me)) is None, 6), "...its port closed")
+    h.stop()
+    shutil.rmtree(opened_dir, ignore_errors=True)
+
+
 def tb_log(x):
     try:
         with open(os.path.join(x.dir, "mirror_bridge.log"), encoding="utf-8", errors="replace") as f:
@@ -417,6 +657,9 @@ def main():
     c, d = B("C", 1004, fast), B("D", 1005, fast)
     e = B("E", 1006)
     g = B("G", 1007)
+    h = B("H", 1008)
+    steam = ThreadingHTTPServer(("127.0.0.1", PORT_STEAM), FakeSteam)
+    threading.Thread(target=steam.serve_forever, daemon=True).start()
     try:
         # an id can itself start with R (1 in 32): read as an id, not as a code losing its R (CI 2026-10-30: the
         # server turned RWE288BGVE into WE288BGVE and refused every request for that Realm)
@@ -640,10 +883,13 @@ def main():
         hosting_guard_checks(c, d)
         server_list_checks(c, d, g)
         presence_checks(e)
+        c.stop(); d.stop()
+        recover_checks(h)
     finally:
-        a.stop(); b.stop(); c.stop(); d.stop(); e.stop(); g.stop()
+        a.stop(); b.stop(); c.stop(); d.stop(); e.stop(); g.stop(); h.stop()
+        steam.shutdown()
         kill_tree(server)
-        for x in (a, b, c, d, e, g):
+        for x in (a, b, c, d, e, g, h):
             shutil.rmtree(x.dir, ignore_errors=True)
     print("\n%d failure(s)" % len(failures))
     return 1 if failures else 0

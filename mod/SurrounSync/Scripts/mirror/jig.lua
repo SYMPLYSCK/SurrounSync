@@ -500,7 +500,7 @@ end
 -- "invisible" after a trip through storage). A bag that can't be removed whole stays.
 function jig.take(comp, uid, n, total)
     if (total == nil or n >= total) and #containers_of(comp, uid) > 0 then
-        if jig.remove_whole(comp, uid) then return true end
+        if jig.remove_whole(comp, uid) then return true, "whole" end   -- (fires none of the events the mod listens to)
         return false, "a bag couldn't be removed whole - left in place"
     end
     return pcall(function() comp:HandleLocalRequestConsumeItem(jig.guid(uid), n, comp, "", false) end)
@@ -827,6 +827,18 @@ function jig.set_starting(comp, want, index)
 end
 
 function jig.is_empty(comp) return #jig.contents_of(comp) == 0 end
+-- the same for a caller that clears what is empty: a list that couldn't be read counts as items in it (contents_of
+-- gives none for it)
+function jig.surely_empty(comp)
+    local n, bad = 0, false
+    local ok = pcall(function()
+        util.each(comp.MainJigContainers, function(_, c)
+            local read, k = pcall(function() return c:get()[ITEMS]:GetArrayNum() end)
+            if read and type(k) == "number" then n = n + k else bad = true end
+        end)
+    end)
+    return ok and not bad and n == 0
+end
 -- the body's own (top-level) containers: none means nothing can be put in yet
 function jig.container_count(comp)
     local ok, n = pcall(function() return #containers_of(comp, nil) end)
@@ -836,6 +848,36 @@ end
 function jig.top_containers(comp) return containers_of(comp, nil) end
 -- the grids the item holder_uid holds (an ammo tin's, a bag's), same form
 function jig.containers_in(comp, holder_uid) return containers_of(comp, holder_uid) end
+
+-- Something items lie in (a pack, clothes, a vest, a case or tin), not something they are part of: a gun, a magazine, a
+-- flashlight, a helmet and a mask hold their magazine, rounds, battery, goggles and filter the same way in the data.
+local BAG_TYPES = { ["Jig.ItemType.Backpack"] = true, ["Jig.ItemType.Container"] = true, ["Jig.ItemType.BodyArmor"] = true,
+                    ["Jig.ItemType.Torso"] = true, ["Jig.ItemType.Legs"] = true }
+function jig.is_bag(da)
+    local asset, kind = jig.asset(da), nil
+    if not util.valid(asset) then return false end
+    pcall(function() kind = name_str(asset.ItemType.TagName) end)
+    return BAG_TYPES[kind] == true
+end
+
+-- uids of what lies in a one-cell compartment: worn gear, the guns in hand, the quick slots
+function jig.in_slots(comp)
+    local out = {}
+    pcall(function()
+        util.each(comp.MainJigContainers, function(_, c)
+            local ct = c:get()
+            local cells = 0
+            pcall(function() cells = ct[COLS] * ct[ROWS] end)
+            if cells <= 1 then util.each(ct[ITEMS], function(_, el) pcall(function() out[jig.uid_str(el:get()[UID])] = true end) end) end
+        end)
+    end)
+    return out
+end
+
+-- an item's condition (h: one of contents_of, read in this frame)
+function jig.set_condition(h, x, y)
+    return (pcall(function() h.el:get()[INFO][DURABILITY] = { X = x, Y = y } end))
+end
 
 function jig.generate(comp)
     return pcall(function() comp:InitializeJigComponent() end)

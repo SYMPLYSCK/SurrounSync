@@ -179,7 +179,7 @@ def main():
     base = tempfile.mkdtemp(prefix="mirror_bots_")
     print("bots in " + base, flush=True)
     ids = [int(x) for x in a.ids.split(",") if x]
-    bots = [Bot(b, a.bridge, a.port, base, i * 2.1, a.radius, a.spin) for i, b in enumerate(ids)]
+    bots = [Bot(b, a.bridge, a.port, base, 2 * math.pi * i / len(ids), a.radius, a.spin) for i, b in enumerate(ids)]
     accepted, end = set(), time.time() + a.secs
     try:
         while time.time() < end and all(b.proc.poll() is None for b in bots):

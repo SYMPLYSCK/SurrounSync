@@ -54,6 +54,8 @@ Auth header for member calls: `Authorization: Member <member_id>:<key>`.
 | `POST .../invites` | member | one-time invite code, valid 7 days |
 | `POST /invites/redeem` | invitee (20/h/IP) | invite → member id + key |
 | `POST .../key` | member | new key (the old one stops working) |
+| `POST /recover` | anyone (6/h/IP) | start a Steam sign-in for a lost key; returns `{state, expires_in}` (5.5 min, one use) |
+| `POST /recover/finish` | holder of the state (30/h/IP) | `{state, openid, have}`: Steam's OpenID 2.0 answer, checked with Steam. A new key for each invited membership of that SteamID (skipping `have` and ones hosting right now): `{steam_id, realms, hosting}` |
 | `DELETE .../members/<id>`, `POST .../members/<id>/owner` | owner (or yourself to leave) | remove / hand over ownership |
 | `GET /motd` | anyone | the message of the day (`{"id": null}` when none); every bridge asks every minute (0.14.2 and older: every 10 min) |
 | `PUT` / `DELETE /motd` | admin (`Authorization: Admin <token>`, 30/h/IP) | set (`{"text": "...", "hours": 48}` or `"minutes": 30`, 1-500 characters, the expiry optional, not both) / clear. Only exists once the `MOTD_TOKEN` secret is set; `tools/motd.ps1` does all of it |
@@ -64,3 +66,32 @@ All of it in a window (current message, send with an expiry, clear, Make token, 
 
 Keys and invite codes are random; only their sha256 is stored. Steam IDs are as the client claims them
 (display and connection only, not proof of identity).
+
+## A lost key (VERIFY WITH STEAM)
+
+The one place a Steam ID is proven: the connector listens on the player's own loopback address, the player signs in at
+Steam, and the worker asks Steam whether it really signed the answer (`check_authentication`). The answer must be for
+`http://localhost:<port>/surrounsync/<this server's host>/<state>`, so one made for another website, another Realms
+server or another sign-in is refused.
+
+What it goes by is the `steam_id` sent when the Realm was made or the invite taken. Hosting doesn't change it. A membership
+made under another Steam account can't be got back this way. The old key stops working on every PC that still had it.
+
+Memberships from before 2026-12-29 (`members.legacy` = 1) hold the account that hosted last, which may be a friend with a
+borrowed key. So for those:
+
+- hosting still updates the account, and
+- getting one back replaces no key: each account that signs in has one of its own (`recovered_keys`) beside the first, so
+  nobody's sign-in locks anybody else out, and that account gets it back again later, whoever hosted since.
+- a changed key (`POST .../key`) shuts out all of them, and the membership can't be got back with Steam until its next game,
+  which ties it to that account for good.
+
+Back to a worker from before (`npx wrangler rollback <version>`): it runs on with the migrated database, but it lets whoever
+hosts take the account again, so run `UPDATE members SET legacy = 1 WHERE legacy = 0` right before deploying this one anew.
+
+A database made before 2026-12-29 needs its migration first, then the worker (the other way round every call fails):
+
+```
+npx wrangler d1 execute surrounsync-realms --remote --file migrations/2026-12-29-recover.sql
+npm run deploy
+```

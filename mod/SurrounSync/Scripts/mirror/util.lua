@@ -40,10 +40,13 @@ function util.jobs_tick() end
 -- Never LoopAsync + ExecuteInGameThread: ExecuteInGameThread from LoopAsync's thread moves the callback onto the
 -- mod's one hook Lua thread while the game thread may be running Lua on it (UE4SS 3.0.1 LuaMod.cpp), so a UFunction
 -- wrapper being built there read a wrong stack slot: host crashes at the main menu, 2x in 3 kit starts 2026-11-01
--- (DBG-20261101-008). UE4SS's action lock doesn't help: the game thread runs hook Lua without it. What does is that
--- a LoopInGameThreadWithDelay loop is registered once, from the game thread, and runs there. Registering moves the
--- callback onto the hook thread too, so loops asked for off the game thread (main.lua runs on the mod's own thread
--- at mod start) wait for one bootstrap loop that starts them from the game thread.
+-- (DBG-20261101-008). UE4SS's action lock doesn't help: the game thread runs hook Lua without it. Nor a
+-- LoopInGameThreadWithDelay loop, as this used until 2026-12-29: with DefaultExecuteInGameThreadMethod = ProcessEvent
+-- (every player's settings file) UE4SS runs a due pass from its ProcessEvent hook, on whatever thread that call is -
+-- 9 of 3782 passes in 44 s were on an animation or task worker, running this mod's Lua beside the game thread's
+-- (DBG-20261229-001: a crash dump shows both inside Lua). Its frame loop runs from the engine tick (0 of 4573).
+-- Registering moves the callback onto the hook thread too, so loops asked for off the game thread (main.lua runs on
+-- the mod's own thread at mod start) wait for one bootstrap loop that starts them from the game thread.
 local loop_fallback_said = false
 local boot = nil   -- { q = starts waiting, h = its handle (nil until it came back, false once its pass ran) }
 local function in_game_thread()
@@ -51,11 +54,35 @@ local function in_game_thread()
     local ok, yes = pcall(IsInGameThread)
     return not ok or yes ~= false
 end
+-- step() every ms: by frames, else (no engine tick hook in this UE4SS) the delay loop without its passes off the game
+-- thread; the loop's handle, or nil and what UE4SS said
+local function thread_loop(ms, step)
+    if type(LoopInGameThreadAfterFrames) == "function" then
+        local due = os.clock() + ms / 1000
+        local ok, h = pcall(LoopInGameThreadAfterFrames, math.min(10, math.max(1, math.floor(ms / 100))), function()
+            local t = os.clock()
+            if t < due then return end
+            due = t + ms / 1000
+            step()
+        end)
+        if ok and h ~= nil then return h end
+    end
+    local ok, h = pcall(LoopInGameThreadWithDelay, math.floor(ms), function() if in_game_thread() then step() end end)
+    if ok and h ~= nil then return h end
+    return nil, h
+end
+-- fn() once on the game thread, on the next engine tick; false when UE4SS has no way
+function util.post(fn)
+    if type(ExecuteInGameThread) ~= "function" then return false end
+    local m = type(EGameThreadMethod) == "table" and EGameThreadMethod.EngineTick or nil
+    if not (m and pcall(ExecuteInGameThread, fn, m)) then ExecuteInGameThread(fn) end
+    return true
+end
 local function boot_start(start)
     if boot then boot.q[#boot.q + 1] = start; return true end
     local b = { q = { start } }
     boot = b   -- (before the call: its first pass can run on the game thread before the handle comes back)
-    local ok, h = pcall(LoopInGameThreadWithDelay, 0, function()
+    local h = thread_loop(0, function()
         if b.h then pcall(CancelDelayedAction, b.h) end
         b.h = false
         if boot == b then boot = nil end
@@ -63,7 +90,7 @@ local function boot_start(start)
         b.q = {}
         for _, s in ipairs(q) do s() end
     end)
-    if not (ok and h ~= nil) then
+    if h == nil then
         if boot == b then boot = nil end
         return false
     end
@@ -100,16 +127,17 @@ function util.game_loop(ms, fn, context)
     end
     local function start()
         if stopped then return true end
-        local ok, h = pcall(LoopInGameThreadWithDelay, math.floor(ms), step)
-        if ok and h ~= nil then
+        local h, why = thread_loop(ms, step)
+        if h ~= nil then
             handle = h
             if stopped then stop() end
             return true
         end
-        log.warn("util.game_loop: LoopInGameThreadWithDelay refused for " .. tostring(context) .. ": " .. tostring(h))
+        log.warn("util.game_loop: LoopInGameThreadWithDelay refused for " .. tostring(context) .. ": " .. tostring(why))
         return fallback()
     end
-    if type(LoopInGameThreadWithDelay) == "function" and type(CancelDelayedAction) == "function" then
+    if (type(LoopInGameThreadAfterFrames) == "function" or type(LoopInGameThreadWithDelay) == "function")
+        and type(CancelDelayedAction) == "function" then
         if in_game_thread() then return start() and stop or nil end
         if boot_start(start) then return stop end
     end
@@ -274,6 +302,16 @@ function util.find_by_id(id, near)
     local a = best and util.addr(best)
     if a then by_id[id], id_of_addr[a] = { o = best, a = a, at = t }, id end
     return best
+end
+
+-- Which world this game (the host) plays, for what is kept on disk with it: a Realm's id, or the save's name; nil while
+-- a level loads.
+function util.world_key(session)
+    local rp = package.loaded["mirror.realmplay"]
+    local rid = type(rp) == "table" and rp.hosting_id and rp.hosting_id()
+    if rid then return "realm:" .. tostring(rid) end
+    local w = session and session.world_save and session.world_save()
+    return w and w ~= "" and w or nil
 end
 
 function util.vec(v)
@@ -474,7 +512,9 @@ end
 local function hook_end_play()
     if end_hooked then return end
     end_hooked = true
-    -- classes without their own ReceiveEndPlay run the engine's (an override is hooked per class below)
+    -- (an override is hooked per class below. A class without one: NOT told in this game build - kit 2026-12-29: a land
+    -- mine and a well destroyed from Lua ran no hook and stayed in the lists, valid, at 0,0,0, until the garbage
+    -- collection. Whoever keeps something by address for such a class checks it is still the same object.)
     util.hook("/Script/Engine.Actor:ReceiveEndPlay", on_end_play, nil, true)
     util.hook("/Script/Engine.ActorComponent:ReceiveEndPlay", on_end_play, nil, true)
 end
@@ -482,7 +522,11 @@ end
 util.watch_ends = hook_end_play
 local function track_add(t, o)
     local a = util.addr(o)
-    if a and not t.set[a] then t.set[a] = util.class_name(o) or true; t.list[#t.list + 1] = o end
+    if not a then return end
+    if not t.set[a] then t.set[a] = util.class_name(o) or true; t.list[#t.list + 1] = o
+    -- (an ended one nobody told of, and its address is a new object's now: listed by address, the class is the new one's
+    -- - the next prune dropped it for having another class than the old one)
+    else t.set[a] = util.class_name(o) or true end
 end
 -- cls -> { fn, ... }: told of each object BeginPlay adds to that class's list (a walk's objects are not: the caller reads
 -- the list for those)

@@ -2919,6 +2919,56 @@ def realm_guest_load_reads_the_realm_character_not_emss_cache(L, tmp):
 
 
 @test
+def a_load_in_place_leaves_no_event_site_behind(L, tmp):
+    """Kit 2026-12-29: the persistent level stays over a load, and with it the old world's event sites, settlement and
+    quest camps - without their containers, which are saved actors and are removed. The shells piled up, and a guest took
+    one for the host's camp: 7 of 17 without a crate. The load places all of them anew."""
+    make_slot(tmp, "S1")
+    session_rt(L, tmp)
+    L.execute(r"""
+        HOOKS = {}
+        local util = require("mirror.util")
+        util.ensure_hook = function(p, pre) HOOKS[p] = pre; return true end
+        local LEVEL_P = "/Game/Levels/PersistentLevel.PersistentLevel:PersistentLevel."
+        function thing(name, x, level)
+            ADDRS = (ADDRS or 100) + 1
+            local a = { addr = ADDRS, at = { X = x, Y = 0, Z = 500 } }
+            a.IsValid = function() return true end
+            a.GetAddress = function() return a.addr end
+            a.GetClass = function() return { IsValid = function() return true end,
+                GetFName = function() return { ToString = function() return name end } end } end
+            a.GetFullName = function() return name .. " " .. (level or LEVEL_P) .. name .. "_1" end
+            a.K2_GetActorLocation = function() return a.at end
+            a.K2_DestroyActor = function() a.gone = true; a.at = { X = 0, Y = 0, Z = 0 } end
+            return a
+        end
+        CRATE, CAMP, OBS, TOWN, QUEST = thing("Container_X_C", 1000), thing("Prefab_AbandonedCamp_C", 1000),
+            thing("Alternate_CoyotesObservatory_C", 2000), thing("Prefab_Settlement3_C", 3000), thing("Prefab_Quest_BanditCamp1_C", 4000)
+        OTHER, TEMPLATE = thing("Prefab_AbandonedCamp_C", 5000, "/Game/Levels/Other.Other:PersistentLevel."), thing("Prefab_AbandonedCamp_C", 0)
+        TEMPLATE.at.Z = 0
+        FindAllOf = function(c)
+            if c == "EMSObject" then return { EMSOBJ } end
+            if c == "PrefabMaster_C" then return { CAMP, OBS, TOWN, QUEST, OTHER, TEMPLATE } end
+            return {}
+        end
+        local find, cdo = StaticFindObject, util.cdo
+        StaticFindObject = function(p) if p:find("EMSActorSaveInterface", 1, true) then return thing("EMSActorSaveInterface", 9) end return find(p) end
+        util.cdo = function(p)
+            if p:find("Default__GameplayStatics", 1, true) then
+                return { IsValid = function() return true end,
+                         GetAllActorsWithInterface = function(_, _, _, out) out[1] = { get = function() return CRATE end } end }
+            end
+            return cdo(p)
+        end
+    """)
+    L.execute('session.init(CFG, "guest", function() return true end); for _, fn in ipairs(TICKS) do fn(0.5) end')
+    L.execute(MENU_LOAD.replace('"MainMenu"', '"LongdownValley"'))
+    check(L.eval('CRATE.gone') is True, "(control) the old world's saved actors are removed at the load")
+    check(L.eval('CAMP.gone and OBS.gone and TOWN.gone and QUEST.gone') is True, "...and its event sites, settlement and quest camp as a whole")
+    check(not L.eval('OTHER.gone') and not L.eval('TEMPLATE.gone'), "...no other level's, and no template at the world's origin")
+
+
+@test
 def load_runs_frames_after_animation_leaves_the_workers(L, tmp):
     """Report 2026-10-29 12:00:43 (ending a Realm while running): the cvars only stop new parallel animation tasks;
     destroying + loading in the same call waited for one already running in a hooked function -> deadlock on the Lua
@@ -3300,7 +3350,8 @@ def hostgone_countdown_runs_in_my_pause_menu(L, tmp):
                 Client_PauseGame = function(self, on) if on == false then RESUMED = RESUMED + 1; self.PauseMenu = nil end end }
         local ffo = FindFirstOf
         function FindFirstOf(c) if c == "HUD_Game_C" then return HUD end return ffo(c) end
-        REAL_CLOCK = os.clock; CLK = REAL_CLOCK(); os.clock = function() return CLK end
+        -- (from a whole second: 30 - 19 times "1 s" of a clock at .37 was 11.0000000001, shown as 12, in 1 run of 5)
+        REAL_CLOCK = os.clock; CLK = math.ceil(REAL_CLOCK()); os.clock = function() return CLK end
         function MENU(n) for _ = 1, n do CLK = CLK + 1; session.menu_tick() end end
     ''')
     try:

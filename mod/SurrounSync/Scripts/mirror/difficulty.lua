@@ -123,18 +123,22 @@ end
 -- The player's own difficulty, kept from the last time they were in one of their own saves (for a Realm's owner
 -- to give an existing Realm theirs; in the Realm the game runs the Realm's). Never while a restore is owed: the
 -- game may still run the host's values then.
+-- (only this game writes it: kept once read, a guest asks every 2 s. A read that failed is asked again.)
+local mine_text = nil
 local function mine_path() return localdir.get() .. "\\" .. MINE end
 function difficulty.remember_mine(save_name, snap)
     if difficulty.pending() then return false end
     snap = snap or difficulty.snapshot()
     if not snap then return false end
-    local ok = fs.write(mine_path(), "# " .. tostring(save_name) .. "\n" .. difficulty.encode(snap))
+    local text = "# " .. tostring(save_name) .. "\n" .. difficulty.encode(snap)
+    local ok = fs.write(mine_path(), text)
+    mine_text = ok and text or nil
     if ok then log.info("difficulty: remembered your own difficulty (" .. tostring(save_name) .. ")") end
     return ok
 end
 function difficulty.mine()
-    local text = fs.read(mine_path())
-    return difficulty.decode(text), text and text:match("^# ([^\r\n]+)")
+    mine_text = mine_text or fs.read(mine_path())
+    return difficulty.decode(mine_text), mine_text and mine_text:match("^# ([^\r\n]+)")
 end
 
 return difficulty

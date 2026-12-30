@@ -200,7 +200,7 @@ local function copy_code(code)
         ("Your friend code: " .. code), "good")
 end
 
--- "Ann, Bob (connecting)" - every other player the bridge knows (up to three guests)
+-- "Ann, Bob (connecting)" - every other player the bridge knows
 local function players_text(l, only_guests)
     local out = {}
     for _, p in ipairs((l and l.players) or {}) do
@@ -322,8 +322,9 @@ local function model()
     elseif r == "host" then
         local names = players_text(l)
         local n = l and l.players and #l.players or (l and l.peer and 1 or 0)
-        m.headline = "HOSTING" .. (n > 0 and string.format(" (%d/%d)", n + 1, (l and l.slots or 3) + 1) or "")
-        m.detail = names and (names .. (n == 1 and " is here." or " are here.")) or "Waiting for friends to join (up to 3)."
+        local most = l and l.slots or require("mirror.version").MAX_PLAYERS - 1   -- friends that fit
+        m.headline = "HOSTING" .. (n > 0 and string.format(" (%d/%d)", n + 1, most + 1) or "")
+        m.detail = names and (names .. (n == 1 and " is here." or " are here.")) or "Waiting for friends to join (up to " .. most .. ")."
     elseif session.state() == "joined" then
         m.headline = "IN " .. who:upper() .. "'S WORLD"
         m.detail = "Leave any time - your character goes home with everything you have."
@@ -477,7 +478,7 @@ local JOIN_ERRORS = {
     badpass = "Wrong password. Check it with the host and join again.",
     blocked = "Too many wrong passwords. The host has to host again before you can retry.",
     declined = "The host declined your request to join.",
-    full = "That game is full (four players). Try again when someone leaves.",
+    full = "That game is full. Try again when someone leaves.",
     kicked = "The host removed you from their game.",
     busy = "That player is in someone else's game right now, not hosting. Join again once they host.",
 }
@@ -495,7 +496,7 @@ local function watch_requests()
         end
     end
     -- MAX PLAYERS (host rule): the bridge forgets it when it restarts, so keep it in line with the lobby file
-    local want_slots = (tonumber(require("mirror.hostrules").my_value("players")) or 4) - 1
+    local want_slots = (tonumber(require("mirror.hostrules").my_value("players")) or require("mirror.version").MAX_PLAYERS) - 1
     if l and l.slots and l.slots ~= want_slots and os.clock() - (slots_sent_at or -100) > 3 then
         slots_sent_at = os.clock()
         link.bridge_cmd("slots " .. want_slots)

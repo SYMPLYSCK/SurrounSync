@@ -494,8 +494,17 @@ local function stop_spawners()
     if n > 0 then log.info("vehicles: stopped " .. n .. " vehicle spawner(s) - the host's cars are the ones here") end
 end
 
+-- (cars bought from the trader, below)
+local shop = { hook = "/Game/Inventory/Traders/Traders/BP_VehicleTraderSpawner.BP_VehicleTraderSpawner_C:SpawnVehicle",
+               cars = "^/Game/Blueprints/Vehicles/[%w_/]+%.(Vehicle_[%w_]+_C)$", near = 2500, hook_in = 0.0,
+               bought = {},    -- guest: name here -> the car, until the host's list has it
+               pairs = {} }    -- host: name here -> this guest's name for it
+
 local function host_list()
     local lines = {}
+    for n, theirs in pairs(shop.pairs) do
+        if alive(cars[n]) then lines[#lines + 1] = "=bought " .. n .. " " .. theirs end
+    end
     for n, v in pairs(cars) do
         if alive(v) and not copy_names[n] then
             local l, r = transform(v)
@@ -508,8 +517,88 @@ local function host_list()
     return table.concat(lines, "\n")
 end
 
+-- A car bought from the vehicle trader (decompiled 2026-12-29): the button takes the money and has the map's one spawner
+-- make the car, in the buyer's game only. A guest's car was no car of the host's world: the host's next list took it
+-- away, and it was in no save. The guest tells the host, whose spawner makes one too; it is listed like any other car,
+-- and the one already standing here becomes that car.
+-- (after the game's function ran: the car stands there)
+function shop.on_spawn(self, class)
+    if role ~= "guest" or mate or not in_world then return end
+    local at = transform(self:get())
+    local cp = class:get():GetFullName():match("^%S+ (.+)$")
+    local cn = cp and cp:match(shop.cars)
+    local best, name, far
+    for _, v in ipairs(cn and at and FindAllOf(cn) or {}) do
+        local n = alive(v) and name_of(v)
+        local l = n and not alive(cars[n]) and not rev[n] and not shop.bought[n] and transform(v)
+        local d = l and util.dist(l, at)
+        if d and d < shop.near and (not far or d < far) then best, name, far = v, n, d end
+    end
+    if not best then log.warn("vehicles: a car was bought (" .. tostring(cp) .. ") but isn't here"); return end
+    shop.bought[name] = best
+    shop.out:send("B " .. name .. " " .. cp)
+    log.info("vehicles: bought a " .. cn .. " - telling the host")
+end
+
+-- The host's list names the pair ("=bought", its car, the buyer's name for it): the bought one stands for the host's from
+-- now on. By name: by kind and place, two of the same kind bought at once were mixed up (review 2026-12-29).
+function shop.take(body)
+    for n, name in body:gmatch("=bought (%S+) (%S+)") do
+        local car = shop.bought[name]
+        shop.bought[name] = nil
+        if alive(car) and not alive(alias[n]) then
+            alias[n], rev[name], cars[name] = car, n, car
+            log.info("vehicles: the car bought here is the host's " .. n .. " now")
+        end
+    end
+end
+
+-- host: this link's guest is gone, and its names for cars with it
+function shop.forget_guest()
+    for mine, name in pairs(shop.pairs) do
+        if util.same(alias[name], cars[mine]) then alias[name] = nil end
+    end
+    shop.pairs = {}
+end
+
+function shop.make(p)
+    if role ~= "host" then return end
+    local n, cp = p:match("^B (%S+) (%S+)$")
+    local cn = cp and cp:match(shop.cars)
+    if not cn then return end
+    local cls, spawner = StaticFindObject(cp), nil
+    for _, s in ipairs(FindAllOf("BP_VehicleTraderSpawner_C") or {}) do
+        if util.valid(s) and not s:GetFullName():find("Default__", 1, true) then spawner = s; break end
+    end
+    if not (spawner and util.valid(cls)) then log.warn("vehicles: a guest bought a " .. cn .. ", but it can't be made here"); return end
+    local had = {}
+    for _, v in ipairs(FindAllOf(cn) or {}) do had[name_of(v) or ""] = true end
+    spawner:SpawnVehicle(cls)
+    for _, v in ipairs(FindAllOf(cn) or {}) do
+        local mine = alive(v) and name_of(v)
+        if mine and not had[mine] then
+            cars[mine], new_car, shop.pairs[mine] = v, true, n
+            -- (their game calls it by its own name until the list with ours is there)
+            if not alive(cars[n]) then alias[n] = v end
+            log.info("vehicles: a guest bought a " .. cn .. " - here too (" .. mine .. ")")
+            return
+        end
+    end
+    log.warn("vehicles: a guest bought a " .. cn .. ", but the trader here made none")
+end
+
+shop.told = function(self, class) util.safe(shop.on_spawn, "vehicles.bought", self, class) end
+function shop.tick(dt)
+    if mate then return end
+    shop.out = shop.out or events.reliable("carbuy")
+    shop.hook_in = shop.hook_in - dt
+    if role == "guest" and shop.hook_in <= 0 then shop.hook_in = 2.0; util.ensure_hook(shop.hook, shop.told) end
+    shop.out:pump(function(p) util.safe(shop.make, "vehicles.make_bought", p) end)
+end
+
 local function apply_list(body)
     if not scan() then return false end
+    shop.take(body)
     local want = {}
     for line in body:gmatch("[^\n]+") do
         util.pause()
@@ -518,7 +607,7 @@ local function apply_list(body)
             want[n] = true
             local l = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
             local r = { Pitch = tonumber(pi), Yaw = tonumber(ya), Roll = tonumber(ro) }
-            local c = alias[n] or cars[n]
+            local c = alias[n] or (not shop.bought[n] and cars[n] or nil)
             if alive(c) then
                 local busy = (peer and util.same(peer.car, c)) or util.same(c, driving) or vehicles.other_drives(c)
                 if not busy then set_state(c, sc, sf, sh) end
@@ -532,7 +621,7 @@ local function apply_list(body)
         end
     end
     for n, c in pairs(cars) do
-        if not want[n] and not rev[n] and not retired[n] and alive(c) and not util.same(c, driving) then
+        if not want[n] and not rev[n] and not retired[n] and not shop.bought[n] and alive(c) and not util.same(c, driving) then
             retire(c, n)
             stats.removed = stats.removed + 1
         end
@@ -715,23 +804,27 @@ function vehicles.on_base(base, world)
     return l, cr.Yaw + base.yaw
 end
 
--- Seats: 0 driver (the car's PlayerLocation), 1 front passenger (mirrored across the car), 2 and 3 the
--- seats behind them. The game has only the driver's seat; the others are spots the mod puts people in.
+-- Seats: 0 driver (the car's PlayerLocation), 1 front passenger (mirrored across the car), 2 and 3 the seats
+-- behind them, 4 between those two, 5 between the front ones (a third row would stick out of most cars).
+-- The game has only the driver's seat; the others are spots the mod puts people in.
 local REAR = 95
+-- seat -> how far across from the driver's side (1 the middle, 2 the other side), rows back
+local SEATS = { [0] = { 0, 0 }, { 2, 0 }, { 0, 1 }, { 2, 1 }, { 1, 1 }, { 1, 0 } }
 seat_point = function(car, seat)
     seat = (seat == true and 1) or tonumber(seat) or 0
+    local across, back = table.unpack(SEATS[seat] or SEATS[1])
     local pt
     pcall(function()
         local t = car.PlayerLocation:K2_GetComponentToWorld()
         pt = { X = t.Translation.X, Y = t.Translation.Y, Z = t.Translation.Z }
-        if seat % 2 == 1 then
+        if across > 0 then
             local c, rv = car:K2_GetActorLocation(), car:GetActorRightVector()
-            local d = (pt.X - c.X) * rv.X + (pt.Y - c.Y) * rv.Y + (pt.Z - c.Z) * rv.Z
-            pt = { X = pt.X - 2 * d * rv.X, Y = pt.Y - 2 * d * rv.Y, Z = pt.Z - 2 * d * rv.Z }
+            local d = across * ((pt.X - c.X) * rv.X + (pt.Y - c.Y) * rv.Y + (pt.Z - c.Z) * rv.Z)
+            pt = { X = pt.X - d * rv.X, Y = pt.Y - d * rv.Y, Z = pt.Z - d * rv.Z }
         end
-        if seat >= 2 then
-            local fv = car:GetActorForwardVector()
-            pt = { X = pt.X - REAR * fv.X, Y = pt.Y - REAR * fv.Y, Z = pt.Z - REAR * fv.Z }
+        if back > 0 then
+            local fv, d = car:GetActorForwardVector(), back * REAR
+            pt = { X = pt.X - d * fv.X, Y = pt.Y - d * fv.Y, Z = pt.Z - d * fv.Z }
         end
     end)
     return pt
@@ -739,12 +832,12 @@ end
 
 local peers_mod
 P = function() peers_mod = peers_mod or require("mirror.peers"); return peers_mod end
--- slot (host 0, guests 1-3) of the player this copy shows
+-- slot (host 0, guests 1-5) of the player this copy shows
 function vehicles.player_slot() local t = link.tags(); return P().slot_of(t and t.out) end
 -- name of the car this copy's player rides along in (nil = none)
 function vehicles.rides_in() return peer_rides end
 
--- Passenger seat (1-3) of the player in `slot` riding car n: the riders in slot order, the same on every game.
+-- Passenger seat (1-5) of the player in `slot` riding car n: the riders in slot order, the same on every game.
 seat_of = function(n, slot)
     local list, seen = {}, {}
     local function add(s, seat)
@@ -761,12 +854,12 @@ seat_of = function(n, slot)
     table.sort(list, function(a, b) return a.s < b.s end)
     local taken, got = {}, {}
     for _, e in ipairs(list) do
-        if e.seat and e.seat >= 1 and e.seat <= 3 and not taken[e.seat] then taken[e.seat], got[e.s] = true, e.seat end
+        if e.seat and e.seat >= 1 and e.seat <= #SEATS and not taken[e.seat] then taken[e.seat], got[e.s] = true, e.seat end
     end
     for _, e in ipairs(list) do
         if not got[e.s] then
-            for k = 1, 3 do if not taken[k] then taken[k], got[e.s] = true, k; break end end
-            got[e.s] = got[e.s] or 3
+            for k = 1, #SEATS do if not taken[k] then taken[k], got[e.s] = true, k; break end end
+            got[e.s] = got[e.s] or #SEATS
         end
     end
     return got[slot] or 1
@@ -1195,11 +1288,13 @@ function vehicles.tick(dt)
             release_peer_car(); peer_rides = nil; unseat_ghost()
             alias, rev, driving, retired, frozen, unknown, wake_at, pending = {}, {}, nil, {}, {}, {}, {}, {}
             made_for_drive, parked, made_cars, copy_names = {}, {}, {}, {}
+            shop.bought, shop.pairs = {}, {}
             known_state, told, applied_state, waiting_state = {}, {}, {}, {}
         end
     end
     if not in_world then return end
     util.safe(horn_tick, "vehicles.horn_tick", dt)
+    util.safe(shop.tick, "vehicles.shop", dt)
     if role == "host" then
         local guest_here = session and session.guest_in_world and session.guest_in_world()
         if not guest_here and (peer or peer_rides) then
@@ -1207,6 +1302,7 @@ function vehicles.tick(dt)
             log.info("vehicles: the other player left - their car and seat let go")
         end
         if not guest_here and #made_cars > 0 then remove_made_cars() end
+        if not guest_here and next(shop.pairs) then shop.forget_guest() end
         if guest_here then
             car_hook_in = car_hook_in - dt
             if car_hook_in <= 0 then car_hook_in = 2.0; util.ensure_hook(MASTER .. ":ReceiveBeginPlay", on_car_begin) end
@@ -1331,7 +1427,7 @@ end
 local function forget_world()
     cars, alias, rev, retired, frozen, unknown, wake_at, pending = {}, {}, {}, {}, {}, {}, {}, {}
     made_for_drive, parked, known_state, near_cars, state_keys, state_idx = {}, {}, {}, {}, {}, 0
-    made_cars, copy_names = {}, {}
+    made_cars, copy_names, shop.bought, shop.pairs = {}, {}, {}, {}
     driving, riding, entered_with, peer, master_cls = nil, nil, nil, nil, nil
     seated, seated_as, ghost_collide_at = false, nil, nil
     scan_age, list_sent, pass, entered_at, applied_at = math.huge, nil, 0, now, -100.0

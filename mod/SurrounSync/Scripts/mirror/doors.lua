@@ -22,8 +22,10 @@ local GARAGE = { flag = "Opened?", closed_when = false, open = garage_press, clo
 local KINDS = {
     BP_LockedDoor_C            = { flag = "Closed?", closed_when = true, toggle = "Event_Door", lock = "IsLocked?" },
     BP_WarehouseDoors_C        = { flag = "IsClosed", closed_when = true, toggle = "Event_Door" },
-    BP_ContainerDoors_C        = { flag = "Open?", closed_when = false, toggle = "Event_Door" },
-    BP_BarrierGate_C           = { flag = "Open?", closed_when = false, toggle = "Event_Door" },
+    -- (these two have their flag the wrong way round, decompiled 2026-12-29: Event_Door on Open? = true clears it and
+    -- plays the opening; Open? comes back when they are shut)
+    BP_ContainerDoors_C        = { flag = "Open?", closed_when = true, toggle = "Event_Door" },
+    BP_BarrierGate_C           = { flag = "Open?", closed_when = true, toggle = "Event_Door" },
     -- Lab sliding doors (decompiled, player report 2026-11-01: "the doors will only open for the player that has
     -- opened them, meaning two key cards are needed"): a keycard sets Unlocked (whose OnRep turns the frame green and
     -- clears Locked) and slides the door with TL_DoorsKeycard; pressing an unlocked one plays that timeline back and
@@ -105,6 +107,39 @@ local KINDS = {
             if o.TL_Doors:GetPlaybackPosition() <= 0.001 then o.IsClosed = true end
         end,
     },
+    -- The lab's circuit boxes (decompiled 2026-12-29): pulling the levers unlocks its doors and flips its light
+    -- switches (each copied above), then CanInteract? goes false: used up. In the other games it could still be pulled,
+    -- which flipped the lights back. "Open" = used: its flag, no more sparks, lid and levers where the pull leaves them.
+    -- "Unlocked" = its lid: the first press only opens that (DoorClosed? false, Timeline), the second pulls the levers.
+    BP_LaboratoryCircuitBox_C      = {
+        lock = "DoorClosed?", after_unlock = function(o) o.Timeline:Play() end,
+        flag = "CanInteract?", closed_when = true, open_only = true,
+        open = function(o)
+            o["CanInteract?"] = false
+            o.ParticleSystem:Deactivate()
+            o.Door:K2_SetRelativeRotation({ Pitch = 0, Yaw = 120, Roll = 0 }, false, {}, false)
+            o.Lever1:K2_SetRelativeLocation({ X = 7, Y = 9, Z = 28 }, false, {}, false)
+            o.Lever2:K2_SetRelativeLocation({ X = 16, Y = 9, Z = 28 }, false, {}, false)
+        end,
+    },
+    -- the lab stairwell's switches: Event_LightSwitch turns each of its Lights over (0 or 1.5), one after the other
+    BP_LaboratoryStairwellLightSwitch_C = {
+        toggle = "Event_LightSwitch",
+        is_open = function(o) return o.Lights[1].PointLight.Intensity > 0.01 end,
+    },
+    -- The police station's lever: LeverToggled? is true while it is up. The pull also calls its Actors (the garage
+    -- shutter, copied above); moving the lever alone doesn't.
+    BP_Lever_C                     = {
+        flag = "LeverToggled?", closed_when = true,
+        open = function(o) o.LeverMovement:PlayFromStart() end,
+        close = function(o) o.LeverMovement:Reverse() end,
+    },
+    -- radios: on = heard (the game only turns the sound's volume, 0.5 or 0)
+    BP_Radio_C                     = {
+        is_open = function(o) return o.Audio.VolumeMultiplier > 0.01 end,
+        open = function(o) o.Audio:SetVolumeMultiplier(0.5) end,
+        close = function(o) o.Audio:SetVolumeMultiplier(0.0) end,
+    },
 }
 
 local POLL = 0.25
@@ -132,8 +167,11 @@ local lock_role, lock_session = nil, nil
 local function lock_link(m, out, back) return { m = m, out = out, back = back, blob = nil, sent = nil, ops_sent = nil, ack = 0, seen = {} } end
 local LOCKS = { lock_link(doorlock, "locks", "lock_g"), lock_link(vehlock, "vlocks", "vlock_g") }
 
+-- nil at the world's origin: a door that went with its camp (still listed until the garbage collection), or one whose
+-- camp isn't in its place yet
 local function key(obj, cls)
     local l = obj:K2_GetActorLocation()
+    if math.abs(l.X) < 100 and math.abs(l.Y) < 100 and math.abs(l.Z) < 100 then return nil end
     return string.format("%s@%d,%d,%d", cls, math.floor(l.X / 10 + 0.5), math.floor(l.Y / 10 + 0.5), math.floor(l.Z / 10 + 0.5))
 end
 
@@ -147,6 +185,7 @@ local function bp(dir, cls) local n = cls:gsub("_C$", ""); return dir .. n .. ".
 -- again - 7 walks of ~57 ms in 6.5 min in test-sync instead of 2. Unhooked, the group re-walks every 5 min.)
 local HOOKS = {
     BP_LockedDoor_C = bp("/Game/Blueprints/Other/Doors/", "BP_LockedDoor_C"),
+    BP_Radio_C = bp("/Game/Blueprints/Other/Radio/", "BP_Radio_C"),
 }
 for cls in pairs(KINDS) do
     if cls:find("^Buildable_") then HOOKS[cls] = bp("/Game/Blueprints/BuildingSystem/Actors/Doors/", cls) end
@@ -164,6 +203,18 @@ for _, m in ipairs(MASTER_DOOR) do if KINDS[m] then GROUP[m] = "BP_MasterDoor_C"
 local scan_idx = 0
 local warm = 0
 
+-- Doors that come after the first scan: a camp or event site brings its gate, container doors and radio along
+-- (settlements hold the only barrier gates), a player builds one. Each class's turn comes round after ~80 s only, and
+-- the doors without a BeginPlay were walked again after 5 min: a camp's gate opened before that was never told
+-- (kit 2026-12-29: raised on the host, down for the guest who joined). So what arrives has its class looked at now.
+local SITE_CLASSES = { "BP_BarrierGate_C", "BP_ContainerDoors_C", "BP_Radio_C" }
+local SITE_AFTER, SITE_FOR = 2.0, 14.0   -- s after a site's start: its parts stand; a walk may have to wait its turn
+local soon, soon_last = {}, false   -- class -> true: scanned before its turn; the last scan was such a one
+local site_left, site_in, site_walk = 0.0, 0.0, false
+local walks = require("mirror.peers").shared("door_walks")
+for cls in pairs(HOOKS) do util.on_instance(cls, function() soon[cls] = true end) end
+util.on_instance("PrefabMaster_C", function() site_left, site_in, site_walk = SITE_FOR, SITE_AFTER, true end)
+
 local function rescan_class(cls)
     local objs, walked = util.instances(cls, HOOKS[cls], GROUP[cls])
     for id, d in pairs(list) do if d.cls == cls then list[id] = nil end end
@@ -173,30 +224,36 @@ local function rescan_class(cls)
         -- get each remote toggle twice - open and straight back shut
         local ok, id = false, nil
         if util.class_name(o) == cls then ok, id = pcall(key, o, cls) end
-        if ok then list[id] = { obj = o, kind = kind, cls = cls } end
+        if ok and id then list[id] = { obj = o, kind = kind, cls = cls } end
     end
     return walked
 end
 
+-- (one function for all: every door is read 4 times a second for each guest, a new one each time was garbage)
+local r_open, r_unlocked
+local function read_it(d)
+    local kind, obj = d.kind, d.obj
+    if kind.is_open then r_open = kind.is_open(obj) == true
+    elseif kind.flag then r_open = (obj[kind.flag] == true) ~= kind.closed_when end
+    if kind.lock then r_unlocked = obj[kind.lock] ~= true end
+    if kind.unlock then r_unlocked = obj[kind.unlock] == true end
+end
 local function read(d)
-    local open, unlocked
-    pcall(function()
-        if d.kind.is_open then open = d.kind.is_open(d.obj) == true
-        elseif d.kind.flag then open = (d.obj[d.kind.flag] == true) ~= d.kind.closed_when end
-        if d.kind.lock then unlocked = d.obj[d.kind.lock] ~= true end
-        if d.kind.unlock then unlocked = d.obj[d.kind.unlock] == true end
-    end)
-    return open, unlocked
+    r_open, r_unlocked = nil, nil
+    pcall(read_it, d)
+    return r_open, r_unlocked
 end
 
+-- (this start of the module: my changes are numbered from 1 again, the other game must not take them for old news)
+local RUN, peer_run = string.format("%x%04x", os.time(), math.random(0, 0xffff)), nil
 local function put()
     local lines = {}
     for id, m in pairs(mine) do
-        lines[#lines + 1] = string.format("%s %d %d %d %.3f", id, m.n, m.open == nil and -1 or (m.open and 1 or 0),
+        lines[#lines + 1] = string.format("%s%s %d %d %d %.3f", m.retold and "~" or "", id, m.n, m.open == nil and -1 or (m.open and 1 or 0),
             m.unlocked == nil and -1 or (m.unlocked and 1 or 0), m.dot or 0)
     end
     table.sort(lines)
-    link.put_blob("doors", table.concat(lines, "\n"))
+    link.put_blob("doors", "=run " .. RUN .. "\n" .. table.concat(lines, "\n"))
     dirty = false
 end
 
@@ -214,15 +271,15 @@ end
 local function nearest(id)
     local cls, x, y, z = id:match("^([^@]+)@(%-?%d+),(%-?%d+),(%-?%d+)$")
     if not cls then return nil end
-    local best, best_d = nil, 10.0
+    local best, best_d, best_id = nil, 10.0, nil
     for oid, d in pairs(list) do
         if d.cls == cls then
             local a, b, c = oid:match("@(%-?%d+),(%-?%d+),(%-?%d+)$")
             local dist = math.sqrt((a - x) ^ 2 + (b - y) ^ 2 + (c - z) ^ 2)
-            if dist < best_d then best, best_d = d, dist end
+            if dist < best_d then best, best_d, best_id = d, dist, oid end
         end
     end
-    return best
+    return best, best_id
 end
 local function apply(id, e)
     local d = list[id] or nearest(id)
@@ -261,13 +318,41 @@ local function count(t) local c = 0; for _ in pairs(t) do c = c + 1 end; return 
 
 local function take_peer()
     if not peer_blob then return end
+    local run = peer_blob:match("^=run (%S+)")
+    if run and run ~= peer_run then peer_run, seen = run, {} end
     for line in peer_blob:gmatch("[^\n]+") do
-        local id, n, o, u, dot = line:match("^(%S+) (%d+) (%-?%d) (%-?%d) (%S+)$")
+        local re, id, n, o, u, dot = line:match("^(~?)(%S+) (%d+) (%-?%d) (%-?%d) (%S+)$")
         n = tonumber(n)
         if id and n and n > (seen[id] or 0) then
             seen[id] = n
             local e = { open = tri(o), unlocked = tri(u), dot = tonumber(dot) }
-            if not apply(id, e) then pending[id] = e end
+            -- ("~": how the host saw it when it thought I had left. I hadn't, if I have a change of my own to it)
+            local own = re == "~" and (mine[id] and id or select(2, nearest(id)))
+            if own and mine[own] then e = nil end
+            if e and not apply(id, e) then pending[id] = e end
+        end
+    end
+end
+
+-- Host: this copy's guest left. What it switched itself is in no list of mine (it was in its own), and mine may still hold
+-- an older "open" for a door it shut after: whoever comes back read neither right (kit 2026-12-29: a radio, a stairwell's
+-- lights and a lever). So every door somebody touched is told as it stands now. (A link that was only down for a while
+-- looks the same from here: such a line is marked, and a guest who never left keeps its own changes.)
+local touched, guest_here = {}, false
+local function guest_left()
+    local here = role == "host" and session.guest_in_world and session.guest_in_world() or false
+    local left = guest_here and not here
+    guest_here = here
+    if not left then return end
+    for id, d in pairs(list) do
+        if util.valid(d.obj) then
+            local open, unlocked = read(d)
+            local m = mine[id]
+            if (touched[id] or open or unlocked) and not (m and m.open == open and m.unlocked == unlocked) then
+                record(id, d, open, unlocked)
+                mine[id].retold = true
+            end
+            last[id] = { open = open, unlocked = unlocked }
         end
     end
 end
@@ -304,8 +389,11 @@ local function sync_locks(L)
         local g = link.get_blob(L.back)
         -- (this link's own vehicles module: the guest whose changes these are, so vehlock knows whose seat is whose)
         if g then L.ack = m.take_ops(g, L.seen, require("mirror.vehicles")) end
-        local k = m.gen() .. ":" .. L.ack .. ":" .. tostring(L.seen.run)
-        if k ~= L.sent then L.sent = k; link.put_blob(L.out, m.dump(L.ack, L.seen.run)) end
+        local gen, run = m.gen(), tostring(L.seen.run)
+        if not L.sent or gen ~= L.sent_gen or L.ack ~= L.sent_ack or run ~= L.sent_run then
+            L.sent, L.sent_gen, L.sent_ack, L.sent_run = true, gen, L.ack, run
+            link.put_blob(L.out, m.dump(L.ack, L.seen.run))
+        end
         return
     end
     local b = link.get_blob(L.out)
@@ -335,11 +423,32 @@ function doors.tick(dt)
         if rescan_class(CLASSES[warm]) then warm = warm - 1 end
         return
     end
+    if site_left > 0 then
+        site_left, site_in = site_left - dt, site_in - dt
+        if site_in <= 0 then
+            site_in = SITE_AFTER
+            -- (one walk for the whole door group, GROUP)
+            -- (and one for all guests of a host: each has its own copy of this module, all told of the site in one frame)
+            if site_walk and os.clock() - (walks.at or -100) > 1.0 then
+                walks.at = os.clock()
+                util.instances_rewalk(SITE_CLASSES[1])
+            end
+            site_walk = false
+            for _, cls in ipairs(SITE_CLASSES) do rescan_class(cls) end
+        end
+    end
     scan_in = scan_in - dt
     if scan_in <= 0 then
         scan_in = RESCAN
-        scan_idx = scan_idx % #CLASSES + 1
-        rescan_class(CLASSES[scan_idx])
+        -- (every other scan at most: classes whose doors keep coming don't keep the rest from their turn)
+        local cls = not soon_last and next(soon) or nil
+        soon_last = cls ~= nil
+        if cls then soon[cls] = nil
+        else
+            scan_idx = scan_idx % #CLASSES + 1
+            cls = CLASSES[scan_idx]
+        end
+        rescan_class(cls)
         for id, e in pairs(pending) do
             if apply(id, e) then pending[id] = nil end
         end
@@ -348,14 +457,20 @@ function doors.tick(dt)
     poll_in = poll_in - dt
     if poll_in > 0 then return end
     poll_in = POLL
+    guest_left()
     for id, d in pairs(list) do
         if util.valid(d.obj) then
             local open, unlocked = read(d)
             local was = last[id]
             if not was then
                 last[id] = { open = open, unlocked = unlocked }
+                -- the host's world is what a guest joins, and the game saves no door: one that stands open, or is
+                -- unlocked or switched on, when it is first seen here (opened before co-op started, or before this
+                -- guest's link was made) is told too. The guest's stands the same already: nothing happens there.
+                if role == "host" and (open or unlocked) then record(id, d, open, unlocked) end
             elseif open ~= was.open or unlocked ~= was.unlocked then
                 last[id] = { open = open, unlocked = unlocked }
+                touched[id] = true
                 local ex = expect[id]
                 if ex and now < ex["until"] and ex.open == open and ex.unlocked == unlocked then
                     expect[id] = nil
@@ -378,7 +493,8 @@ end
 -- A world load: the old world's doors are gone (the host stays active through it, so set_active never clears them),
 -- and what this game opened or unlocked there belongs to that world - sent on, it would unlock a door of the next.
 function doors.forget()
-    list, last, expect, seen, pending = {}, {}, {}, {}, {}
+    list, last, expect, seen, pending, touched = {}, {}, {}, {}, {}, {}
+    soon, site_left = {}, 0.0
     if next(mine) then mine = {}; put() end   -- (at once: the rescan after a load takes several ticks)
     if active then warm, scan_in = #CLASSES, RESCAN end
 end

@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -61,10 +62,16 @@ class Realms
     volatile int playersNow = -1, playersMax = -1;
     public Func<string> PingLocation;            // this PC's Steam ping location (null = not known yet)
     public Func<string, int> PingTo;             // estimated ms to a ping location (-1 = unknown)
+    public Action<string, string> Publish;       // (path, text) of every mirror_realms.txt written
     bool beatBodyRefused;
     public void SetPlayers(int now, int max) { playersNow = now; playersMax = max; }
 
-    class Job { public string seq, verb; public string[] args; public string rest; public ulong steam; public string name; }
+    // a job from the mod, or (signIn set) Steam's answer to a sign-in, queued by its listener
+    class Job
+    {
+        public string seq, verb; public string[] args; public string rest; public ulong steam; public string name;
+        public SignIn signIn; public Dictionary<string, string> openid;
+    }
 
     public Realms(string dir, string apiUrl, string modDir, string build, Action<string> log)
     {
@@ -72,6 +79,7 @@ class Realms
         root = Path.Combine(dir, "Saved", "SurrounSyncRealms");
         url = (apiUrl ?? "").TrimEnd('/');
         this.log = log;
+        SurrounSyncShared.Reach.Log = log;
         modVersion = SurrounSyncShared.Release.ModVersion(modDir) ?? "unknown";
         int p;
         protocol = int.TryParse(SurrounSyncShared.Release.ModProtocol(modDir), out p) && p > 0 ? p.ToString() : "1";
@@ -125,7 +133,9 @@ class Realms
             throw new Api("bad_reply", "the server sent a message without its checks");
         else line = "motd " + id + " " + exp + " " + text;
         if (line == lastMotd) return;
-        lock (writeLock) WriteFile(Path.Combine(dir, "mirror_motd.txt"), line + "\nEND\n");
+        string path = Path.Combine(dir, "mirror_motd.txt"), whole = line + "\nEND\n";
+        lock (writeLock) WriteFile(path, whole);
+        if (Publish != null) Publish(path, whole);
         lastMotd = line;
         log("motd: " + (id == "" ? "no message of the day" : "message of the day " + id));
     }
@@ -189,6 +199,7 @@ class Realms
                 Job j = null;
                 lock (jobs) if (jobs.Count > 0) j = jobs.Dequeue();
                 if (j == null) break;
+                if (j.signIn != null) { FinishSignIn(j); continue; }
                 string result;
                 try { result = Run(j); }
                 catch (Api e) { result = "fail " + e.Code + " " + Clean(e.Message); }
@@ -236,6 +247,7 @@ class Realms
                 if (j.args.Length < 2 || (j.args[1] != "on" && j.args[1] != "off")) throw new Api("bad_input", "public <id> on [password] | off");
                 return SetPublic(Id(j, 0), j.args[1] == "on", After(j.rest, 2));
             case "joinpublic": return JoinPublic(Id(j, 0), After(j.rest, 1), j);
+            case "recover": return Recover(j);
         }
         throw new Api("bad_command", "unknown Realm command " + j.verb);
     }
@@ -766,6 +778,278 @@ class Realms
         return "ok";
     }
 
+    // ---- VERIFY WITH STEAM: a lost key comes back once Steam confirms the account ----
+    //
+    // The player signs in at Steam (in the Steam client, or a browser), Steam sends them back to a port this bridge opens
+    // on loopback only, and the server asks Steam whether it signed that answer. Nothing waits on the worker: the port
+    // has its own thread, which only queues the answer. The state, the answer and the keys never reach a log or the mod,
+    // which gets "recover <waiting|done|failed> <n or code> <text>".
+
+    const string STEAM_OPENID = "https://steamcommunity.com/openid/login";
+    static readonly Regex CLAIMED = new Regex(@"^https://steamcommunity\.com/openid/id/([0-9]{17})$");
+    const int SIGNIN_MS = 5 * 60 * 1000;
+    const int MAX_REQUEST = 16 * 1024;               // (localhost cookies of other programs come along)
+    const string PAGE = "<!doctype html><meta charset=\"utf-8\"><title>SurrounSync</title>"
+        + "<body style=\"font-family:sans-serif;margin:3em\"><h1>Now go back to the game</h1>"
+        + "<p>Steam has answered. SurrounSync is checking it, and the REALMS page in the game tells you how it went. "
+        + "You can close this window.</p></body>";
+
+    class SignIn
+    {
+        public string state, path, url; public ulong steam; public string name; public long until;
+        public List<TcpListener> listeners;
+        public volatile bool stopped;                // nothing more is taken: answered, cancelled, replaced or timed out
+        public void Close() { foreach (var l in listeners) l.Stop(); }
+    }
+    SignIn signIn;            // the pending one (lock (state))
+    string recoverLine;       // "recover ..." for the mod, null = none (lock (state))
+
+    // "recover" starts a sign-in (a pending one stops), "recover browser" opens it in the browser, "recover cancel"
+    string Recover(Job j)
+    {
+        string how = j.args.Length > 0 ? j.args[0] : "";
+        if (how == "cancel") { StopSignIn(); return "ok"; }
+        if (how == "browser")
+        {
+            SignIn cur;
+            lock (state) cur = signIn;
+            if (cur == null || cur.stopped) throw new Api("no_recovery", "no Steam sign-in is waiting");
+            if (!Open(cur.url)) throw new Api("open_failed", "couldn't open a web browser");
+            return "ok waiting";
+        }
+        if (how != "") throw new Api("bad_input", "recover [browser|cancel]");
+        StopSignIn();
+        string st = Str(Call("POST", "/recover", null, null, null), "state");
+        if (!TOKEN.IsMatch(st)) throw new Api("bad_reply", "the server sent a bad sign-in");
+        int wait, port;
+        if (!int.TryParse(TestEnv("SURROUNSYNC_TEST_SIGNIN_MS"), out wait)) wait = SIGNIN_MS;
+        var s = new SignIn { state = st, steam = j.steam, name = j.name, until = Clock.Ms() + wait, listeners = Listen(out port) };
+        // (the server's name is in it: another Realms server that passed on a state of the real one gets an answer the
+        // real one refuses)
+        s.path = "/surrounsync/" + new Uri(url).Authority + "/" + st;
+        s.url = SignInUrl(port, s.path);
+        lock (state) { signIn = s; recoverLine = "recover waiting 0 waiting for the Steam sign-in"; }
+        new Thread(() => Await(s)) { IsBackground = true, Name = "sign-in" }.Start();
+        log("realms: verify with Steam: waiting for the sign-in");
+        // the Steam client first: the player is signed in there already (without it, OPEN IN BROWSER is on the page)
+        if (!Open("steam://openurl/" + s.url)) Open(s.url);
+        return "ok waiting";
+    }
+
+    void StopSignIn()
+    {
+        SignIn s;
+        lock (state) { s = signIn; signIn = null; recoverLine = null; if (s != null) s.stopped = true; }
+        if (s != null) s.Close();
+    }
+
+    // one random port on 127.0.0.1 and on ::1 ("localhost" may be either). Both or another port: whatever else listens
+    // on the other would be given the answer
+    static List<TcpListener> Listen(out int port)
+    {
+        for (int tries = 1; ; tries++)
+        {
+            var v4 = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
+            v4.Start();
+            port = ((IPEndPoint)v4.LocalEndpoint).Port;
+            if (!Socket.OSSupportsIPv6) return new List<TcpListener> { v4 };
+            try
+            {
+                var v6 = new TcpListener(IPAddress.IPv6Loopback, port) { ExclusiveAddressUse = true };
+                v6.Start();
+                return new List<TcpListener> { v4, v6 };
+            }
+            catch (SocketException e)
+            {
+                // (a PC with IPv6 switched off has no ::1 to listen on, or for anyone else to)
+                if (e.SocketErrorCode == SocketError.AddressNotAvailable) return new List<TcpListener> { v4 };
+                v4.Stop();
+                if (tries >= 5) throw;
+            }
+        }
+    }
+
+    static string SignInUrl(int port, string path)
+    {
+        string home = "http://localhost:" + port, any = Uri.EscapeDataString("http://specs.openid.net/auth/2.0/identifier_select");
+        return STEAM_OPENID + "?openid.ns=" + Uri.EscapeDataString("http://specs.openid.net/auth/2.0")
+            + "&openid.mode=checkid_setup&openid.claimed_id=" + any + "&openid.identity=" + any
+            + "&openid.realm=" + Uri.EscapeDataString(home)
+            + "&openid.return_to=" + Uri.EscapeDataString(home + path);
+    }
+
+    // test switches, honoured only against a local Realms server
+    string TestEnv(string name) { return url.StartsWith("http://127.0.0.1:") ? Environment.GetEnvironmentVariable(name) : null; }
+
+    // a web or steam:// address, by whatever Windows has for it (tests: written to a file instead)
+    bool Open(string address)
+    {
+        try
+        {
+            string file = TestEnv("SURROUNSYNC_TEST_OPEN");
+            if (!string.IsNullOrEmpty(file)) File.AppendAllText(file, address + "\n");
+            else using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true })) { }
+            return true;
+        }
+        // (the type only: a message may quote the address, and the address holds the sign-in's state)
+        catch (Exception e) { log("realms: couldn't open the Steam sign-in (" + e.GetType().Name + ")"); return false; }
+    }
+
+    // the sign-in's own thread: takes connections until the answer came, it was stopped, or its time ran out
+    void Await(SignIn s)
+    {
+        string failed = "recover failed timeout the Steam sign-in wasn't finished in time";
+        try
+        {
+            while (!s.stopped && Clock.Ms() < s.until)
+            {
+                bool took = false;
+                foreach (var l in s.listeners)
+                {
+                    if (s.stopped || !l.Pending()) continue;
+                    var c = l.AcceptTcpClient();
+                    took = true;
+                    // (each on its own: a browser may open a connection it sends nothing on)
+                    ThreadPool.QueueUserWorkItem(_ => Answer(s, c));
+                }
+                if (!took) Thread.Sleep(50);
+            }
+        }
+        catch (Exception e)
+        {
+            // (stopped from another thread: the listener is gone under us, which is how it ends)
+            if (!s.stopped) { log("realms: verify with Steam: " + e.GetType().Name); failed = "recover failed listen couldn't wait for the sign-in"; }
+        }
+        bool over;
+        lock (state)
+        {
+            over = signIn == s && !s.stopped;
+            if (over) { s.stopped = true; signIn = null; recoverLine = failed; }
+        }
+        if (!over) return;
+        s.Close();
+        log("realms: verify with Steam: " + failed.Substring(15));
+        Write();
+    }
+
+    // one connection: only the sign-in's own return address is answered, once; anything else gets a 404
+    void Answer(SignIn s, TcpClient c)
+    {
+        try
+        {
+            using (c)
+            {
+                var stream = c.GetStream();
+                stream.ReadTimeout = stream.WriteTimeout = 5000;
+                var openid = Callback(RequestLine(stream), s.path);
+                bool taken = false;
+                if (openid != null)
+                    lock (state) if (signIn == s && !s.stopped) taken = s.stopped = true;
+                if (taken)
+                {
+                    s.Close();
+                    lock (jobs) jobs.Enqueue(new Job { signIn = s, openid = openid, steam = s.steam, name = s.name });
+                    signal.Set();
+                }
+                byte[] page = Encoding.UTF8.GetBytes(taken ? PAGE : "");
+                byte[] head = Encoding.ASCII.GetBytes("HTTP/1.1 " + (taken ? "200 OK" : "404 Not Found")
+                    + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + page.Length
+                    + "\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n");
+                stream.Write(head, 0, head.Length);
+                stream.Write(page, 0, page.Length);
+            }
+        }
+        catch (IOException) { }   // (the other end went quiet or away)
+        catch (Exception e) { log("realms: verify with Steam: " + e.GetType().Name); }
+    }
+
+    // the request's first line, once its headers are all in (size and time capped); null = anything else
+    static string RequestLine(Stream s)
+    {
+        var buf = new byte[MAX_REQUEST];
+        int n = 0;
+        long until = Clock.Ms() + 10000;
+        while (n < buf.Length && Clock.Ms() < until)
+        {
+            int k = s.Read(buf, n, buf.Length - n);
+            if (k <= 0) break;
+            n += k;
+            string head = Encoding.ASCII.GetString(buf, 0, n);
+            if (head.Contains("\r\n\r\n")) return head.Substring(0, head.IndexOf("\r\n", StringComparison.Ordinal));
+        }
+        return null;
+    }
+
+    // "GET /surrounsync/<server>/<state>?openid..... HTTP/1.1" -> the openid.* parameters (form encoded), else null
+    static Dictionary<string, string> Callback(string line, string path)
+    {
+        var p = (line ?? "").Split(' ');
+        string want = path + "?openid.";
+        if (p.Length != 3 || p[0] != "GET" || !p[1].StartsWith(want, StringComparison.Ordinal) || !p[2].StartsWith("HTTP/1.")) return null;
+        var openid = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in p[1].Substring(p[1].IndexOf('?') + 1).Split('&'))
+        {
+            int at = pair.IndexOf('=');
+            if (at < 0) return null;
+            string k = Uri.UnescapeDataString(pair.Substring(0, at).Replace('+', ' '));
+            if (!k.StartsWith("openid.", StringComparison.Ordinal)) continue;
+            if (openid.ContainsKey(k)) return null;
+            openid[k] = Uri.UnescapeDataString(pair.Substring(at + 1).Replace('+', ' '));
+        }
+        return openid;
+    }
+
+    // worker thread: Steam's answer to the server, the keys it gives to disk
+    void FinishSignIn(Job j)
+    {
+        lock (state) if (signIn != j.signIn) return;   // cancelled or started again since Steam answered
+        string line;
+        try { line = "recover done " + Recovered(j); }
+        catch (Api e) { line = "recover failed " + e.Code + " " + Clean(e.Message); }
+        catch (Exception e) { line = "recover failed error " + Clean(e.Message); }
+        if (line.StartsWith("recover failed")) log("realms: verify with Steam: " + line.Substring(15));
+        lock (state) { signIn = null; recoverLine = line; }
+        Write();
+    }
+
+    static Api OtherAccount() { return new Api("other_account", "that sign-in is another Steam account, not the one playing on this PC"); }
+
+    // -> "<Realms back> <the ones hosted right now>"
+    string Recovered(Job j)
+    {
+        string claimed;
+        j.openid.TryGetValue("openid.claimed_id", out claimed);
+        var who = CLAIMED.Match(claimed ?? "");
+        // (checked before the server hears of it too: it replaces the keys of whoever signed in, so another account's
+        // answer would shut that player's games out, for keys this PC then throws away)
+        if (who.Success && who.Groups[1].Value != j.steam.ToString()) throw OtherAccount();
+        // the Realms whose key works here keep it
+        List();
+        var have = new List<string>();
+        lock (state)
+            // (the server takes 100; one left out only gets a new key that is saved here)
+            foreach (var kv in listed) if (have.Count < 100 && !kv.Value.StartsWith("realm " + kv.Key + " offline ")) have.Add(kv.Key);
+        var b = new Dictionary<string, object> {
+            { "state", j.signIn.state }, { "openid", j.openid }, { "player_name", Name(j.name, 32) }, { "have", have } };
+        var r = Call("POST", "/recover/finish", null, b, null);
+        if (Str(r, "steam_id") != j.steam.ToString()) throw OtherAccount();
+        int n = 0, unsaved = 0;
+        foreach (var o in (r.ContainsKey("realms") ? r["realms"] as object[] : null) ?? new object[0])
+        {
+            try { Joined(o as Dictionary<string, object>); }
+            catch (Exception e) { unsaved++; log("realms: verify with Steam: a key wasn't saved: " + Clean(e.Message)); continue; }
+            DeleteLogged(RefusedFile(Str(o as Dictionary<string, object>, "realm_id")));
+            n++;
+        }
+        // (the rest are saved; the next try gets these again, their keys not working here)
+        if (unsaved > 0) throw new Api("not_saved", "a Realm key couldn't be saved on this PC");
+        var hosting = new List<string>();
+        foreach (var o in (r.ContainsKey("hosting") ? r["hosting"] as object[] : null) ?? new object[0])
+            hosting.Add(Clean(Convert.ToString(o)));
+        log("realms: verified with Steam: " + n + " key(s) back, " + hosting.Count + " hosted right now");
+        return n + " " + string.Join(", ", hosting.ToArray());
+    }
+
     // ---- bundle ----
 
     static byte[] Pack(string folder)
@@ -868,7 +1152,21 @@ class Realms
         if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
     }
 
-    void Write()
+    public void Write()
+    {
+        // (built and written under one lock: the sign-in's thread writes too, and an older copy must not land last)
+        lock (writeLock)
+        {
+            string path = Path.Combine(dir, "mirror_realms.txt"), text = Snapshot();
+            try { WriteFile(path, text); }
+            catch (Exception e) { log("realms: couldn't write mirror_realms.txt: " + e.Message); }
+            if (Publish == null) return;
+            try { Publish(path, text); }
+            catch (Exception e) { log("realms: couldn't publish mirror_realms.txt: " + e.Message); }
+        }
+    }
+
+    string Snapshot()
     {
         var sb = new StringBuilder();
         sb.Append("realms ").Append(url == "" ? "unset" : "on").Append(' ').Append(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Append('\n');
@@ -884,12 +1182,11 @@ class Realms
                 sb.Append("servers ").Append(serversAt).Append(' ').Append(servers.Count).Append('\n');
                 foreach (var l in servers) sb.Append(l).Append('\n');
             }
+            if (recoverLine != null) sb.Append(recoverLine).Append('\n');
             foreach (var o in ops) sb.Append(o).Append('\n');
         }
         sb.Append("END\n");
-        lock (writeLock)
-            try { WriteFile(Path.Combine(dir, "mirror_realms.txt"), sb.ToString()); }
-            catch (Exception e) { log("realms: couldn't write mirror_realms.txt: " + e.Message); }
+        return sb.ToString();
     }
 
     // ---- HTTP ----
@@ -924,22 +1221,22 @@ class Realms
     byte[] CallRaw(string method, string path, string id, byte[] data, string type, Dictionary<string, string> headers, out int status, bool allow409)
     {
         ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-        var req = (HttpWebRequest)WebRequest.Create(url + "/v1" + path);
+        var req = SurrounSyncShared.Reach.Create(url + "/v1" + path);
         req.Method = method;
         req.UserAgent = "SurrounSync-Realms/" + modVersion;
         req.Timeout = data != null && data.Length > 65536 ? 120000 : 20000;
         req.ReadWriteTimeout = req.Timeout;
         if (id != null) { var m = Member(id); req.Headers["Authorization"] = "Member " + m.Key + ":" + m.Value; }
         if (headers != null) foreach (var h in headers) req.Headers[h.Key] = h.Value;
-        if (data != null)
-        {
-            req.ContentType = type;
-            req.ContentLength = data.Length;
-            using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
-        }
-        else if (method == "POST" || method == "PUT" || method == "PATCH") req.ContentLength = 0;
         try
         {
+            if (data != null)
+            {
+                req.ContentType = type;
+                req.ContentLength = data.Length;
+                using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
+            }
+            else if (method == "POST" || method == "PUT" || method == "PATCH") req.ContentLength = 0;
             using (var resp = (HttpWebResponse)req.GetResponse())
             {
                 status = (int)resp.StatusCode;
@@ -949,7 +1246,7 @@ class Realms
         catch (WebException e)
         {
             var hr = e.Response as HttpWebResponse;
-            if (hr == null) throw new Api("offline", "can't reach the Realms server (" + e.Status + ")");
+            if (hr == null) { SurrounSyncShared.Reach.Forget(url); throw new Api("offline", "can't reach the Realms server (" + e.Status + ")"); }
             using (hr)
             {
                 status = (int)hr.StatusCode;
@@ -967,7 +1264,7 @@ class Realms
     {
         gen = sha = null;
         ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-        var req = (HttpWebRequest)WebRequest.Create(url + "/v1" + path);
+        var req = SurrounSyncShared.Reach.Create(url + "/v1" + path);
         req.UserAgent = "SurrounSync-Realms/" + modVersion;
         req.Timeout = req.ReadWriteTimeout = 120000;
         var m = Member(id);
@@ -985,7 +1282,7 @@ class Realms
         catch (WebException e)
         {
             var hr = e.Response as HttpWebResponse;
-            if (hr == null) throw new Api("offline", "can't reach the Realms server (" + e.Status + ")");
+            if (hr == null) { SurrounSyncShared.Reach.Forget(url); throw new Api("offline", "can't reach the Realms server (" + e.Status + ")"); }
             using (hr)
             {
                 Dictionary<string, object> j = null;

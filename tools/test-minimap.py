@@ -462,8 +462,13 @@ def other_players():
     c1, c3 = tint(dots[1]["img"]), tint(dots[2]["img"])
     check(c1 is not None and c3 is not None and (c1["R"], c1["G"], c1["B"]) == (ca["R"], ca["G"], ca["B"])
           and (c3["R"], c3["G"], c3["B"]) != (c1["R"], c1["G"], c1["B"]), "a newcomer gets a colour nobody here has")
+    # a full game: five others
+    L.execute("GHOSTS = {}; for i = 1, 5 do GHOSTS[i] = GHOST(7100 + i, 1000 * i, 0) end; TICK(6)")
+    check(all(dots[i] is not None and dots[i]["on"] for i in range(1, 6)), "five other players: five dots")
+    cs = [tint(dots[i]["img"]) for i in range(1, 6)]
+    check(all(cs) and len({(c["R"], c["G"], c["B"]) for c in cs}) == 5, "...in five colours")
     L.execute("GHOSTS = {}; TICK(6)")
-    check(not any(dots[i]["on"] for i in range(1, 4)), "nobody else here: no dots")
+    check(not any(dots[i]["on"] for i in range(1, 6)), "nobody else here: no dots")
     check(L.eval("next(mm._test.big.by)") is None, "big map never opened: no big-map markers made")
 
     # the big map: the minimap switched off on purpose, the dots there still show

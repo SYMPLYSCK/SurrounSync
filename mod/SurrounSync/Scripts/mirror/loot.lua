@@ -36,6 +36,7 @@ local stats = { sent = 0, applied = 0, missing = 0, put = 0, added = 0 }
 -- The same item has a different id in each game: alias maps theirs to ours, rev ours to theirs.
 local alias = {}
 local rev = {}
+local paired_in = {}   -- my uid -> the container it was paired in
 local added_once = {}
 -- uid -> item asset of what this game last saw in a shared container: a take carries it, so the other game
 -- can still find the item when the uid pairing isn't there yet (a fast take right after opening, before
@@ -63,10 +64,15 @@ local function note_items(comp)
         if it.uid and it.da then da_of[it.uid], count_seen[it.uid] = it.da, it.count or 1 end
     end
 end
--- Guest: what each take removed ("<id> <uid as sent>" -> { da, n, at }): the host answers "L" when its copy has
--- none of it (the host took it at the same moment, or this game's copy had an item the host's world doesn't) and
+-- Guest: what each take removed ("<id> <uid as sent>" -> { da, n, at, uid = mine }): the host answers "L" when its copy
+-- has none of it (the host took it at the same moment, or this game's copy had an item the host's world doesn't) and
 -- this game takes it back out of the inventory - else the item existed twice.
 local sent_takes = {}
+-- Host: "<id> <uid>" -> { at, left } when some of that item left the container (left 0: all of it): another guest's take
+-- of the same one is not one of another item of its kind (two guests took one backpack, the host pulled a second one out
+-- of the crate for it, 2026-12-29), and a refusal for it is certain ("L .. *"), somebody has it
+loot._gone, loot._gone_n = {}, 0
+loot._GONE_S = 120
 local game = require("mirror.game")
 local ghost = require("mirror.ghost")
 local crumb = require("mirror.crumb")
@@ -144,7 +150,8 @@ local function list_take(id, uid, left)
     host_list[id] = out
 end
 
-local function shared() return role == "host" or (session and session.in_world()) end
+loot._on = true   -- (loot.stop: this copy's guest left, or co-op ended; its hooks still fire)
+local function shared() return loot._on and (role == "host" or (session and session.in_world())) end
 local function traded() if session and session.checkpoint and shared() then session.checkpoint("loot") end end
 -- Every take and put-in needs a save soon on both sides: the guest's save keeps what it took, the host's
 -- save keeps the container without it. World loot only saved on the guest's side was a dupe: the host
@@ -224,11 +231,44 @@ local function count_of(comp, uid)
     return n
 end
 
+loot._put_seq = {}   -- my uid -> the action number of its last put-in
 local function forget(mine, theirs)
     if theirs then alias[theirs], added_once[theirs] = nil, nil end
-    if mine then rev[mine], added_once[mine], put_sent[mine], put_into[mine], da_of[mine] = nil, nil, nil, nil, nil end
+    if mine then
+        loot._put_seq[mine] = nil
+        rev[mine], added_once[mine], put_sent[mine], put_into[mine], da_of[mine] = nil, nil, nil, nil, nil
+        paired_in[mine] = nil
+    end
+end
+local function pair_up(id, mine, theirs) alias[theirs], rev[mine], paired_in[mine] = mine, theirs, id end
+-- (their item may be paired with another one of mine by now: that pairing stays)
+local function unpair(mine)
+    local theirs = rev[mine]
+    forget(mine, theirs and alias[theirs] == mine and theirs or nil)
+end
+-- A bag, tin or gun leaves with what is in it, and only the bag's own take is told: what was inside stayed paired
+-- with the other game's items. Put into any shared container later, it was dropped as an item already there, and
+-- the host's next list removed it (report 2026-12-28: scopes, magazines and a rifle gone from the gun lockers).
+-- After the frame's takes, every pairing of an item that isn't in its container any more goes.
+local left_from = {}
+local function let_go()
+    if next(left_from) == nil then return end
+    local list = left_from
+    left_from = {}
+    for id, comp in pairs(list) do
+        if util.valid(comp) then
+            local here, gone = {}, {}
+            for _, it in ipairs(jig.contents_of(comp)) do here[it.uid] = true end
+            for uid, at in pairs(paired_in) do if at == id and not here[uid] then gone[#gone + 1] = uid end end
+            for _, uid in ipairs(gone) do unpair(uid); count_seen[uid] = nil end
+        end
+    end
 end
 
+function loot._gone_of(id, uid)
+    local g = loot._gone[id .. " " .. uid]
+    return g and now - g.at < loot._GONE_S and g or nil
+end
 local last_removed = { key = nil, at = -100 }
 local function removed(actor, uid)
     local comp = comp_of(actor)
@@ -242,6 +282,7 @@ local function removed(actor, uid)
     local key = id .. " " .. uid .. " " .. left
     if last_removed.key == key and now - last_removed.at < 0.25 then return end
     last_removed.key, last_removed.at = key, now
+    if left == 0 then left_from[id] = comp end
     local da = da_of[uid]
     local sent_uid = rev[uid] or uid
     if role ~= "host" and held[id] and held[id][sent_uid] then
@@ -255,7 +296,18 @@ local function removed(actor, uid)
     end
     if role ~= "host" and da then
         local n = (count_seen[uid] or (left + 1)) - left
-        if n > 0 then sent_takes[id .. " " .. sent_uid] = { da = da, n = n, at = now } end
+        if n > 0 then sent_takes[id .. " " .. sent_uid] = { da = da, n = n, at = now, uid = uid } end
+    end
+    if role == "host" then
+        if loot._gone_n > 300 then
+            loot._gone_n = 0
+            for k, g in pairs(loot._gone) do
+                if now - g.at > loot._GONE_S then loot._gone[k] = nil else loot._gone_n = loot._gone_n + 1 end
+            end
+        end
+        local g = { at = now, left = left }
+        loot._gone[id .. " " .. uid], loot._gone[id .. " " .. sent_uid] = g, g
+        loot._gone_n = loot._gone_n + 1
     end
     -- how many this take moved, when this game knew the count before it: the other game removes that many, not
     -- down to my "left" (T10 audit 2026-10-31: both took part of one stack within a round trip - 10, host 3, guest
@@ -279,6 +331,11 @@ local function on_removed(self, ItemUID)
     local uid
     pcall(function() uid = uid_str(ItemUID:get()) end)
     if uid and util.valid(actor) then eaten[#eaten + 1] = { actor = actor, uid = uid } end
+end
+-- Host: another guest's copy took this item out of `actor` in a way that fires no event (a bag or gun, whole): my
+-- guest hears of it now, not with a list seconds later - until then it could take the same one again.
+function loot._took_whole(actor, uid)
+    if role == "host" and shared() then eaten[#eaten + 1] = { actor = actor, uid = uid } end
 end
 
 -- Dropping an item onto a stack of the same item (SERVER_RequestStackItem) moves the count with no
@@ -435,13 +492,7 @@ local function kept_t()
     kept = ok and type(p) == "table" and p.shared and p.shared("loot_kept", init) or init
     return kept
 end
-local function world_key()
-    local rp = package.loaded["mirror.realmplay"]
-    local rid = type(rp) == "table" and rp.hosting_id and rp.hosting_id()
-    if rid then return "realm:" .. tostring(rid) end
-    local w = session and session.world_save and session.world_save()
-    return w and w ~= "" and w or nil
-end
+local function world_key() return util.world_key(session) end
 local function kept_file()
     local ok, d = pcall(function() return require("mirror.localdir").get() end)
     return ok and d and (d .. "\\" .. KEPT_FILE) or nil
@@ -454,7 +505,7 @@ local function load_kept()
     if not path then return end
     k.loaded = true
     for line in (fs.read(path) or ""):gmatch("[^\r\n]+") do
-        local w, kind, id, p = line:match("^([^\t]+)\t([ATN])\t([^\t]+)\t(.+)$")
+        local w, kind, id, p = line:match("^([^\t]+)\t([ATND])\t([^\t]+)\t(.+)$")
         -- (no cap: a line left out here was gone from the file at the next save - each game adds at most LATER_MAX)
         if p then k.left[#k.left + 1] = { k = kind, id = id, p = p, t = now, w = w } end
     end
@@ -481,23 +532,73 @@ end
 local function refuse(id, uid, da, s)
     if role ~= "host" then return end
     if orphan then orphan.failed = true; return end
+    loot._refused[id .. " " .. uid] = true
     channel:send("R " .. id .. " " .. uid .. " " .. da .. " " .. s)
 end
+-- host: "<id> <uid>" of the guest's put-ins refused here, until the same item is put there again. The guest may take one
+-- back out before it hears: that take is of an item this world never had - taken by its kind it removed the host's
+-- own, or the guest was told to give its own back (lost).
+loot._refused = {}
+-- guest: a refused item is only in my copy and goes with it when I leave. It goes back into the bag with the game's own
+-- Ctrl+click on its slot (the game checks the room), which needs the window still open; otherwise it stays, held, and
+-- the notice says to take it out.
+loot._back = {}
+function loot._hand_back(id, uid, name)
+    local mine = alias[uid] or uid
+    local comp = still(id, opened[id])
+    if not comp then
+        local actor = find(id)
+        comp = actor and comp_of(actor)
+    end
+    local here = not comp
+    for _, it in ipairs(comp and jig.contents_of(comp) or {}) do if it.uid == mine then here = true; break end end
+    -- (taken back out before the host's answer came: nothing here to hold)
+    if not here then return end
+    held[id] = held[id] or {}
+    held[id][uid] = true
+    -- (a refused stack-up onto a stack of the host's: only part of it is mine - left to the player, as before)
+    if comp and not alias[uid] then
+        local out = {}
+        pcall(function() comp:FindItemByUID(jig.guid(mine), out) end)
+        if util.valid(out.Found) then require("mirror.padinv").quick_take(out.Found) end
+    end
+    loot._back[#loot._back + 1] = { id = id, uid = uid, name = name, at = now + 0.5 }
+end
+function loot._back_step()
+    if not loot._back[1] then return end
+    local list = loot._back
+    loot._back = {}
+    for _, b in ipairs(list) do
+        if now < b.at then loot._back[#loot._back + 1] = b
+        elseif held[b.id] and held[b.id][b.uid] then
+            require("mirror.notify").show("The host's copy of that container had no room for your " .. b.name ..
+                ". Take it back out, or it stays only on your screen.", "bad", "loot_rejected")
+        else
+            require("mirror.notify").show("The host's copy of that container had no room for your " .. b.name ..
+                " - it's back in your bag.", "info", "loot_rejected")
+        end
+    end
+end
+loot._KIND = { A = "put-in", T = "take", N = "stack-up", D = "repair" }   -- (what a kept change is, for the log)
 local function keep_for_later(kind, id, payload)
     if role ~= "host" then return false end
     for _, x in ipairs(later) do if x.p == payload then return true end end
     if #later >= LATER_MAX then
-        -- a take goes first: dropped it leaves a copy behind, a dropped put-in or stack-up loses the guest's item
-        local drop = 1
-        for i, y in ipairs(later) do if y.k == "T" then drop = i; break end end
-        local x = table.remove(later, drop)
-        log.warn(string.format("loot: too many kept changes - dropped the oldest %s for %s%s", x.k == "A" and "put-in" or "take", x.id,
+        -- a repair goes first, then a take: dropped it leaves a copy behind, a dropped put-in or stack-up loses the
+        -- guest's item
+        local drop, take = nil, nil
+        for i, y in ipairs(later) do
+            if y.k == "D" then drop = i; break end
+            if y.k == "T" and not take then take = i end
+        end
+        local x = table.remove(later, drop or take or 1)
+        log.warn(string.format("loot: too many kept changes - dropped the oldest %s for %s%s", loot._KIND[x.k] or "change", x.id,
             x.k == "A" and " (the other player keeps that item)" or ""))
         if x.k == "A" then refund_put(x.p) end
     end
     local x = { k = kind, id = id, p = payload, t = now, w = world_key() }
     later[#later + 1] = x
-    log.info(string.format("loot: %s for %s - container not found here yet, kept to apply when it is", kind == "A" and "put-in" or "take", id))
+    log.info(string.format("loot: %s for %s - container not found here yet, kept to apply when it is", loot._KIND[kind] or "change", id))
     if lasting(x) then load_kept(); save_kept() end
     return true
 end
@@ -534,17 +635,32 @@ local function apply(payload)
         pcall(function() slots = comp.MainJigContainers:GetArrayNum() end)
         if slots == 0 then pcall(jig.generate, comp) end
     end
+    local gone = role == "host" and loot._gone_of(id, theirs)
+    local taken = gone and gone.left == 0
     local have = count_of(comp, uid)
     if have == 0 and alias[uid] then uid = alias[uid]; have = count_of(comp, uid) end
+    if have == 0 and loot._refused[id .. " " .. theirs] then
+        log.info("loot: the other player took back what there was no room for in " .. id .. " - it was never here")
+        return
+    end
     if have == 0 and da ~= "" then
         -- no pairing for that uid: the same kind of item in that container (the biggest stack, which can give
         -- what was taken)
-        local best
-        for _, it in ipairs(jig.contents_of(comp)) do
-            if it.da == da and not it.parent and (not best or (it.count or 1) > (best.count or 1)) then best = it end
+        local best, inside
+        local all, holds = jig.contents_of(comp), {}
+        for _, it in ipairs(all) do if it.parent then holds[it.parent] = true end end
+        -- (that very item was here and is gone: somebody else has it. Pills are as good from another stack; a bag or a
+        -- loaded gun is not another one, that would take somebody's things with it)
+        for i, it in ipairs(all) do
+            if it.da == da and not it.parent and not (taken and (holds[i] or jig.is_bag(it.da)))
+               and (not best or (it.count or 1) > (best.count or 1)) then best = it end
+            -- (never a part of something, a gun's magazine, nor one that holds things itself: those would go with it)
+            if it.da == da and it.parent and not holds[i] and (not inside or (it.count or 1) > (inside.count or 1))
+               and jig.is_bag(all[it.parent].da) then inside = it end
         end
+        best = best or inside   -- (none lies loose: the one in a bag there, rather than pulling it out of the guest's again)
         if best then
-            alias[theirs], rev[best.uid] = best.uid, theirs
+            pair_up(id, best.uid, theirs)
             uid, have = best.uid, best.count or 1
             log.info("loot: matched the other player's take in " .. id .. " by item (" .. (da:match("[%w_]+$") or da) .. ")")
         end
@@ -561,7 +677,7 @@ local function apply(payload)
     if have == 0 and role == "host" then
         -- none of it here: taken here at the same moment, or the guest's copy had it and this world doesn't.
         -- The host's world decides: the guest gives it back.
-        channel:send("L " .. id .. " " .. theirs)
+        channel:send("L " .. id .. " " .. theirs .. (taken and " *" or ""))
         stats.lost = (stats.lost or 0) + 1
         log.info("loot: the other player took " .. ((da ~= "" and da or "?"):match("[%w_]+$") or "?") .. " from " .. id
             .. " - none of it here (taken here at the same moment?) - they give it back")
@@ -572,9 +688,12 @@ local function apply(payload)
     applying = true
     local ok, err = jig.take(comp, uid, take, have)
     applying = false
+    if ok and err == "whole" and role == "host" then
+        pcall(function() require("mirror.peers").relay("mirror.loot", loot, function(m) m._took_whole(actor, uid) end) end)
+    end
     if ok and role == "host" and moved and moved > have then
         -- part of it was taken here at the same moment: the guest gives back what this world didn't have
-        channel:send("L " .. id .. " " .. theirs .. " " .. (moved - have))
+        channel:send("L " .. id .. " " .. theirs .. " " .. (moved - have) .. (gone and " *" or ""))
         stats.lost = (stats.lost or 0) + 1
         log.info(string.format("loot: the other player took %d from %s - only %d here (taken here at the same moment?) - they give %d back",
             moved, id, have, moved - have))
@@ -636,6 +755,26 @@ local function on_added(self, ItemUID, ItemInfo)
     add_q[#add_q + 1] = { uid = uid, id = id, comp = comp, da = da, count = count, dur = dur }
 end
 
+-- An item put in here that is still paired in another container: it left that one with no event this game saw. The
+-- other game still has it there, so it is told of that take too - the put alone would leave it in both.
+function loot._left_unseen(uid, id, da)
+    local from, theirs = paired_in[uid], rev[uid]
+    local mine = alias[theirs] == uid
+    unpair(uid)
+    if not mine or not from or from == id then return end
+    local comp = still(from, opened[from])
+    if not comp then
+        local actor = find(from)
+        comp = actor and comp_of(actor)
+    end
+    -- (a container that's gone here took its contents with it on the other game too: a take would wait there for good)
+    if not comp or count_of(comp, uid) > 0 then return end
+    channel:send(string.format("%s %s 0 %d", from, theirs, next_seq(from)))
+    stats.sent = stats.sent + 1
+    mark_dirty(from, comp)
+    log.info(string.format("loot: %s left %s without an event - telling the other game", (da or "?"):match("[%w_]+$") or "an item", from))
+end
+
 local function flush_adds()
     local q = add_q
     add_q = {}
@@ -643,17 +782,18 @@ local function flush_adds()
         if moved[e.uid] then
             loot._skipped(e.uid, "taken for a move inside the container")
             put_sent[e.uid], put_into[e.uid] = nil, nil
-        elseif rev[e.uid] then
-            -- still paired with the other game's item: an add this game made for the other game (its event came
-            -- late) - nothing to tell. Looked at here, not in the event: dragged here straight out of another shared
-            -- container, the item is still paired in that frame and its take (flush_eaten, before this) lets the
-            -- pairing go - then it's a put. Dropped in the event, the host took it out of the first container, never
-            -- got it in the second, and its next list removed it here too (report 2026-12-26: "my friend is dragging
-            -- items in storages and the items keep disappearing")
+        elseif rev[e.uid] and paired_in[e.uid] == e.id and alias[rev[e.uid]] == e.uid then
+            -- still paired with the other game's item in this very container: an add this game made for the other game
+            -- (its event came late) - nothing to tell. Looked at here, not in the event: dragged here straight out of
+            -- another shared container, the item is still paired in that frame and its take (flush_eaten, let_go,
+            -- before this) lets the pairing go - then it's a put. Dropped in the event, the host took it out of the
+            -- first container, never got it in the second, and its next list removed it here too (report 2026-12-26:
+            -- "my friend is dragging items in storages and the items keep disappearing")
             loot._skipped(e.uid, "taken for the other game's item " .. tostring(rev[e.uid]))
             put_sent[e.uid], put_into[e.uid] = nil, nil
         elseif util.valid(e.comp) then
             local id, uid, da, count, dur = e.id, e.uid, e.da, e.count, e.dur
+            if rev[uid] then loot._left_unseen(uid, id, da) end
             local inside = jig.subtree(e.comp, uid)
             local me = inside and inside[1] or {}
             -- where it sits in the grid (cell:rotated:container[:holder]) so the other game puts it in the same spot;
@@ -661,13 +801,18 @@ local function flush_adds()
             -- Without it the other game looked only at the container's own grids: the item landed loose in the
             -- crate, or nowhere, and the host's next list took it out of the tin here (user 2026-11-03: "vanish")
             local holder = me.parent and me.holder and (":" .. (rev[me.holder] or me.holder)) or ""
-            channel:send(string.format("A %s %s %s %d %.3f %.3f %d %d:%d:%d%s", id, uid, da, count or 1, dur and dur.X or 0, dur and dur.Y or 0, next_seq(id),
+            local s = next_seq(id)
+            loot._put_seq[uid] = s
+            channel:send(string.format("A %s %s %s %d %.3f %.3f %d %d:%d:%d%s", id, uid, da, count or 1, dur and dur.X or 0, dur and dur.Y or 0, s,
                 me.cell or -1, me.rot and 1 or 0, me.slot or -1, holder)
                 .. (jig.worth_sending(inside) and (" " .. jig.encode(inside)) or ""))
             mark_dirty(id, e.comp)
             stats.put = stats.put + 1
             -- (a take out of another container in this frame forgot what the event noted: a stack-up onto it later
             -- needs its count)
+            -- (what is in it as well: a part taken out again before the host's next list went out without its kind, and
+            -- the host's "none here" (L) couldn't be followed - it stayed in both games)
+            for _, x in ipairs(inside or {}) do if x.uid and x.da then da_of[x.uid], count_seen[x.uid] = x.da, x.count or 1 end end
             da_of[uid], count_seen[uid] = da, tonumber(count) or 1
             put_sent[uid], put_into[uid] = put_sent[uid] or now, id
             log.info(string.format("loot: put %s x%d into %s - telling the other game", da:match("[^%.]+$") or da, count or 1, id))
@@ -763,6 +908,29 @@ local made_fn = function(self, LocalComp, ItemID)
         if comp and da then made[#made + 1] = { comp = comp, da = da } end
     end, "loot.made")
 end
+-- Water purified in a container (tablets dropped onto a dirty bottle, canteen or jug): the game removes the dirty one
+-- and the tablets the way its window clears an item with no room (uiremove), and adds the clean one with
+-- AddNewItemToSlot in the dirty one's cell - no event for either (decompiled JigItemOverItemComp PurifyWater). The
+-- host never heard: its next list brought the dirty one back and took the clean one (report 2026-12-28 21:22, fridge).
+-- (no room in that cell: the game goes through JigTryAddItemSomewhere, which made_fn sees)
+loot._PURIFY = "/Game/JigSInventory/Jigsaw/Widgets/ItemOverItem/JigItemOverItemComp.JigItemOverItemComp_C:PurifyWater"
+loot._CLEAN = { DA_WaterBottle = true, DA_WaterCanteen = true, DA_WaterJug = true }
+function loot._purified(self, Receiver, Dropped)
+    if applying or not shared() then return end
+    local slot, tablets = util.obj(Receiver), util.obj(Dropped)
+    if tablets then pcall(function() uiremove.by_player(uid_str(tablets.ItemUniqueID)) end) end
+    if not slot then return end
+    local grid, m = nil, { water = true }
+    pcall(function() uiremove.by_player(uid_str(slot.ItemUniqueID)); m.cell = slot.SlotIndex; grid = slot.ContainerMother end)
+    if not util.valid(grid) then return end
+    pcall(function() m.mother = uid_str(grid.ContainerID); m.comp = grid.JigMultiplayerComp end)
+    if util.valid(m.comp) and m.cell and m.mother then made[#made + 1] = m end
+end
+-- is this item what that entry made?
+function loot._is_made(m, it)
+    if not m.water then return it.da == m.da and not it.parent end
+    return it.cell == m.cell and it.mother == m.mother and loot._CLEAN[(it.da or ""):match("([%w_]+)$") or ""] == true
+end
 local function flush_made()
     if not made[1] then return end
     local list = made
@@ -777,7 +945,7 @@ local function flush_made()
             mark_dirty(id, m.comp)
         elseif ok then
             for _, it in ipairs(jig.contents_of(m.comp)) do
-                if it.da == m.da and not it.parent and not looked[it.uid] then
+                if loot._is_made(m, it) and not looked[it.uid] then
                     looked[it.uid] = true
                     local was = count_seen[it.uid]
                     if not was and not rev[it.uid] and now - (put_sent[it.uid] or -10) >= 1.0 then
@@ -800,20 +968,117 @@ local function player_jig()
 end
 local function local_uid(theirs) return alias[theirs] or theirs end
 
+-- An item repaired in a container (or a repair kit lying in it, used): the game writes its new condition with
+-- ServerFunc_UpdateDurabilityByUID on the container - weapon, armor and attachment, dragged or by the menu (decompiled
+-- JigItemOverItemComp, JigContextMenuComp) - and nothing else. The host never heard: its next list brought the old
+-- condition back, the kit stayed used. The guest tells it as "D <id> <uid> <condition>,<most> <item>"; the host's own
+-- goes with its list. (No action number: an older host ignores the message and would never ack it.)
+loot._DUR = JIG_COMP .. ":ServerFunc_UpdateDurabilityByUID"
+loot._worn = {}
+function loot._on_worn(self, uid)
+    if applying or not shared() then return end
+    local comp = util.obj(self)
+    if not comp or util.same(comp, player_jig()) then return end   -- (my own gun: every shot)
+    local u
+    pcall(function() u = uid_str(uid:get()) end)
+    if u then loot._worn[#loot._worn + 1] = { comp = comp, uid = u } end
+end
+loot._worn_fn = function(self, uid) util.safe(loot._on_worn, "loot.worn", self, uid) end
+-- (a frame on: the hook may run before the game has written it)
+function loot._flush_worn()
+    if not loot._worn[1] then return end
+    local list, told = loot._worn, {}
+    loot._worn = {}
+    for _, m in ipairs(list) do
+        local owner
+        if util.valid(m.comp) then pcall(function() owner = m.comp:GetOwner() end) end
+        local ok, id = false, nil
+        if util.valid(owner) and is_main(owner) then ok, id = pcall(id_of, owner) end
+        if ok and role == "host" then
+            mark_dirty(id, m.comp)
+        elseif ok and not told[m.uid] then
+            told[m.uid] = true
+            for _, it in ipairs(jig.contents_of(m.comp)) do
+                if it.uid == m.uid and it.da then
+                    local theirs = rev[it.uid] or it.uid
+                    -- (its list not taken over yet: that one mustn't bring the old condition back)
+                    for _, h in ipairs(host_list[id] or {}) do
+                        if type(h) == "table" and h.uid == theirs then h.dx, h.dy = it.dx, it.dy end
+                    end
+                    channel:send(string.format("D %s %s %.3f,%.3f %s", id, theirs, it.dx or 0, it.dy or 0, it.da))
+                    log.info("loot: the condition of " .. (it.da:match("[%w_]+$") or "item") .. " in " .. id .. " changed - telling the host")
+                    break
+                end
+            end
+        end
+    end
+end
+function loot._apply_worn(payload)
+    if role ~= "host" or not shared() then return end
+    local id, uid, x, da = payload:match("^D (%S+) (%S+) (%-?%d+%.?%d*),%-?%d+%.?%d* (%S+)$")
+    x = tonumber(x)
+    if not x then return end
+    local actor = find(id)
+    local comp = actor and comp_of(actor)
+    if not comp then
+        stats.missing = stats.missing + 1
+        keep_for_later("D", id, payload)
+        return
+    end
+    local mine, hit, one, n = alias[uid] or uid, nil, nil, 0
+    for _, it in ipairs(jig.contents_of(comp)) do
+        if it.da == da then
+            n, one = n + 1, it
+            if it.uid == mine then hit = it; break end
+        end
+    end
+    -- (no pairing: by its kind, only when there is no other of it)
+    hit = hit or (n == 1 and one) or nil
+    if hit then
+        -- (the most stays this world's)
+        local v = math.max(0, math.min(x, hit.dy or 0))
+        local ok = jig.set_condition(hit, v, hit.dy or 0)
+        log.info(string.format("loot: the other player changed the condition of %s in %s to %.0f%s", da:match("[%w_]+$") or "item", id, v,
+            ok and "" or " - FAILED here"))
+    end
+    mark_dirty(id, comp)   -- (its list says what is true, whichever it was)
+end
+
 local function give_back(p)
-    local id, uid, part = p:match("^L (%S+) (%S+) ?(%d*)$")
+    local id, uid, part, sure = p:match("^L (%S+) (%S+) ?(%d*) ?(%*?)$")
+    sure = sure == "*"   -- (the host saw that very item leave: somebody else has it. Without, the refusal may be wrong)
     local t = id and sent_takes[id .. " " .. uid]
     if not t or now - t.at > 120 then return end
     sent_takes[id .. " " .. uid] = nil
     local pc = player_jig()
     if not pc then return end
+    -- The very item (a move into the bag keeps its uid), when it lies loose. Else one like it that is just a thing: never
+    -- something worn or in hand, never one with things in it (the player's own backpack went for one it had taken,
+    -- with everything in it, 2026-12-29). Out of a bag, where most takes go, only when the host is sure: it stayed
+    -- there, twice in the world (kit 2026-12-29).
     local best
-    for _, it in ipairs(jig.contents_of(pc)) do
-        if it.da == t.da and not it.parent and (not best or (it.count or 1) > (best.count or 1)) then best = it end
+    local items, holds = jig.contents_of(pc), {}
+    for _, it in ipairs(items) do if it.parent then holds[it.parent] = true end end
+    local function in_bag(it) return sure and items[it.parent] and jig.is_bag(items[it.parent].da) end
+    for i, it in ipairs(items) do
+        -- (filled and kept for a while: what is in it is the player's by now)
+        if it.uid == t.uid and it.da == t.da and (not it.parent or in_bag(it)) and not (holds[i] and now - t.at > 10) then best = it; break end
+    end
+    if not best then
+        local slots, merged = jig.in_slots(pc), nil
+        for i, it in ipairs(items) do
+            if it.da == t.da and it.uid ~= t.uid and not holds[i] and not slots[it.uid] then
+                if not it.parent then
+                    if not best or (it.count or 1) > (best.count or 1) then best = it end
+                -- (the stack in the bag it went onto has more than it alone)
+                elseif in_bag(it) and (it.count or 1) > t.n and (not merged or it.count > merged.count) then merged = it end
+            end
+        end
+        best = best or merged
     end
     local name = (t.da:match("([%w_]+)$") or "item"):gsub("^DA_", "")
     if not best then
-        log.warn("loot: the host had no " .. name .. " left in " .. id .. " - couldn't find it here to give back")
+        log.warn("loot: the host had no " .. name .. " left in " .. id .. " - nothing here to give back (" .. (sure and "in use or gone" or "not loose") .. "): it stays")
         return
     end
     local n = math.min(tonumber(part) or t.n, t.n, best.count or 1)
@@ -912,6 +1177,8 @@ local function apply_add(payload)
     local slots = 0
     pcall(function() slots = comp.MainJigContainers:GetArrayNum() end)
     if role ~= "host" then list_add(id, uid, da, count, dx, dy, inside, place) end
+    -- (nothing rolled here yet, or cleared by a refill while the guest had it open: without grids there is no room)
+    if role == "host" and slots == 0 then pcall(jig.generate, comp) end
     if role ~= "host" and slots == 0 then
         added_once[uid] = true
         log.info(string.format("loot: the other player put %s into %s - not opened here yet, it'll be there when opened",
@@ -943,7 +1210,8 @@ local function apply_add(payload)
     end
     acked(id, s, comp)
     added_once[uid] = true
-    alias[uid], rev[mine] = mine, uid
+    loot._refused[id .. " " .. uid] = nil
+    pair_up(id, mine, uid)
     da_of[mine], count_seen[mine] = da, tonumber(count) or 1
     stats.added = stats.added + 1
     local n, miss = 0, 0
@@ -1011,6 +1279,51 @@ local function apply_count(payload)
         ok and "" or (" FAILED: " .. tostring(err))))
 end
 
+-- Guest: loot this game rolled itself is never shown. Every game runs its own refill timer for every container and rolls
+-- new loot at the next open; the host's world has none of it, so a take of it was refused and pulled out of the bag
+-- again (player reports 2026-12-26 and 2026-12-27: 9 and 10 items at once after the host sat in its pause menu for
+-- 105 s; the same in two games 2026-12-29). Put away inside the open, before the window reads the items; the host's
+-- list fills it. Only in the containers the game rolls, and only what nobody put there: not the host's (paired or seen
+-- in its list), not the player's own (seen when put in), nor what is still being told (crafted, filled, refused).
+loot._rolls_cls, loot._waiting = {}, {}
+function loot._rolls(owner)
+    local cls
+    pcall(function() cls = owner:GetClass() end)
+    local a, name = util.addr(cls), util.fname(cls)
+    local e = a and loot._rolls_cls[a]
+    if e and e.name == name then return e.yes end
+    local yes = false
+    for _, p in ipairs(PREFETCH) do
+        local c = main_cls[p]
+        if util.valid(c) then pcall(function() yes = owner:IsA(c) == true end) end
+        if yes then break end
+    end
+    if a then loot._rolls_cls[a] = { name = name, yes = yes } end
+    return yes
+end
+function loot._hide_own(id, comp, owner)
+    if held[id] or made[1] or fills[1] or not loot._rolls(owner) then return end
+    local n = 0
+    applying = true
+    for _, it in ipairs(jig.contents_of(comp)) do
+        local u = it.uid
+        if u and not it.parent and not rev[u] and not count_seen[u] and not put_sent[u] and not loot._add_skip[u] then
+            local ok, done = pcall(jig.take, comp, u, it.count or 1, it.count or 1)
+            if ok and done then n = n + 1 end
+        end
+    end
+    applying = false
+    if n == 0 then return end
+    loot._waiting[id] = true
+    log.info(string.format("loot: %s - %d item(s) of this game's own refill put away until the host's list is here", id, n))
+end
+-- its window is open right now
+function loot._on_screen(comp)
+    local up = false
+    pcall(function() up = util.valid(comp.InventoryWidgetRef) and comp.InventoryWidgetRef:IsVisible() == true end)
+    return up
+end
+
 -- quiet = applied inside the open itself (same frame, before the UI shows it): no redraw needed
 local function sync_from_host(id, quiet)
     local comp, list = opened[id], host_list[id]
@@ -1019,11 +1332,14 @@ local function sync_from_host(id, quiet)
     if held[id] then return end
     local first = not synced[id]
     synced[id] = true
+    -- (a window that waited longer than that for the list, the host in its menu: redrawn only while it is still open)
+    local redraw = now - (opened_at[id] or -100) < 5.0 or (loot._waiting[id] and loot._on_screen(comp))
+    loot._waiting[id] = nil
     -- items this game never told the host about (no put sent, not from a host list): the list below removes them
     local unknown = {}
     if not first then
         for _, it in ipairs(jig.contents_of(comp)) do
-            if not it.parent and not rev[it.uid] and not count_seen[it.uid] then unknown[it.uid] = it.da end
+            if not rev[it.uid] and not count_seen[it.uid] then unknown[it.uid] = { da = it.da, holder = it.holder } end
         end
     end
     applying = true
@@ -1031,15 +1347,20 @@ local function sync_from_host(id, quiet)
     applying = false
     if not ok then log.warn("loot: couldn't take over the host's contents of " .. id .. ": " .. tostring(set)); return end
     if next(unknown) then
-        for _, it in ipairs(jig.contents_of(comp)) do unknown[it.uid] = nil end
-        for uid, da in pairs(unknown) do
-            log.warn(string.format("loot: %s - the host's list removed %s that was never sent to it (%s)", id,
-                (da or "?"):match("[%w_]+$") or "?", loot._add_skip[uid] or "no add event seen for it"))
+        local here = {}
+        for _, it in ipairs(jig.contents_of(comp)) do here[it.uid] = true end
+        for uid, u in pairs(unknown) do
+            -- (gone together with the bag it was in: the bag was told, with what is in it)
+            if not here[uid] and (not u.holder or here[u.holder]) then
+                log.warn(string.format("loot: %s - the host's list removed %s that was never sent to it (%s%s)", id,
+                    (u.da or "?"):match("[%w_]+$") or "?", u.holder and "inside another item; " or "",
+                    loot._add_skip[uid] or "no add event seen for it"))
+            end
         end
     end
     note_items(comp)
     for _, p in ipairs(pairs_) do
-        if p.want.uid then alias[p.want.uid], rev[p.uid] = p.uid, p.want.uid end
+        if p.want.uid then pair_up(id, p.uid, p.want.uid) end
     end
     applying = true
     local lok, mv = pcall(jig.apply_layout, comp, list, local_uid, player_jig())
@@ -1051,7 +1372,7 @@ local function sync_from_host(id, quiet)
         reopened[id] = nil
         if added + removed > 0 then
             -- still open on screen after a reopen: redraw it with the host's items
-            if again and not quiet and now - (opened_at[id] or -100) < 5.0 then
+            if again and not quiet and redraw then
                 pcall(function() game.player():RequestServerData(comp, {}) end)
             end
             stats.fixed = (stats.fixed or 0) + 1
@@ -1060,7 +1381,7 @@ local function sync_from_host(id, quiet)
         end
         return
     end
-    if added + removed > 0 and not quiet and now - (opened_at[id] or -100) < 5.0 then
+    if added + removed > 0 and not quiet and redraw then
         -- open on screen: redraw it with the host's items (no message - it should just look right)
         local owner
         pcall(function() owner = comp:GetOwner() end)
@@ -1083,11 +1404,17 @@ local function on_generated(comp, via)
     if not main then return end
     local ok, id = pcall(id_of, owner)
     if not ok then return end
-    note_items(comp)
     -- A fresh host list (asked while the player came near): take it over right here, inside the open, so the
     -- container never shows this game's copy first. "init" runs before the UI reads it; "request" just after, same frame.
     local fresh = role ~= "host" and host_list[id] and now - (list_at[id] or -100) < FRESH
         and (pending[id] or 0) <= (host_ack[id] or 0)
+    local was_empty = role ~= "host" and jig.is_empty(comp)
+    -- (opened again within 2 s: left as it is below, whatever list is here)
+    if role ~= "host" and (not fresh or (opened[id] and now - (opened_at[id] or -100) < 2.0)) then
+        util.safe(loot._hide_own, "loot.hide_own", id, comp, owner)
+        applying = false
+    end
+    note_items(comp)
     if role == "host" then
         -- Every generation, not just the first: some containers (shops) roll new stock after a while.
         pushed[id] = true
@@ -1110,8 +1437,10 @@ local function on_generated(comp, via)
             applying = true
             pcall(jig.apply_contents, comp, {})
             applying = false
+            loot._waiting[id] = true
         end
-        if host_list[id] and jig.is_empty(comp) then
+        -- (nothing was in it before this open: not one emptied by hiding this game's own roll)
+        if host_list[id] and was_empty then
             local n, miss = jig.set_starting(comp, host_list[id])
             log.info("loot: " .. id .. " preset to the host's items (" .. tostring(n) .. " set"
                 .. (n and miss > 0 and (", " .. miss .. " not loaded here") or (n and "" or (" FAILED: " .. tostring(miss)))) .. ")")
@@ -1135,22 +1464,22 @@ end
 
 local LIST_EVERY, SCAN_EVERY, AHEAD_M, AHEAD_STEP = 120.0, 2.0, 35, 0.15
 local ahead, ahead_scan_in, ahead_step_in = {}, 0.0, 0.0
-local known, list_in = {}, 0.0
 -- The container list is rebuilt LIST_SLICE components per frame (it was one 120-160 ms frame every
 -- LIST_EVERY s); the old list stays in use until the new one is done. Components come from a
 -- tracked list (one walk per world, new ones via BeginPlay) instead of a FindAllOf each time.
+-- Host: one list for the copies of all guests (loot.init); each made its own, all in the same frames after a join.
+local listing = { known = {}, left = 0.0 }
 local JIG = "/Game/JigSInventory/Jigsaw/Components/BP_JigComponent.BP_JigComponent_C"
 local LIST_SLICE = 150
-local build
 local function list_containers()
     -- (the container classes are still being looked up, one per frame: listing now would force them all at once)
-    if round_at < 0 then list_in = 0.1; return end
+    if round_at < 0 then listing.left = 0.1; return end
     local comps, walked = util.instances("BP_JigComponent_C", JIG)
-    if not walked then list_in = 1.0; return end
-    build = { comps = comps, i = 1, out = {} }
+    if not walked then listing.left = 1.0; return end
+    listing.build = { comps = comps, i = 1, out = {} }
 end
 local function list_step()
-    local g, me = ghost.get(), game.player()
+    local g, me, build = ghost.get(), game.player(), listing.build
     local comps, out = build.comps, build.out
     local last = math.min(#comps, build.i + LIST_SLICE - 1)
     for i = build.i, last do
@@ -1165,13 +1494,13 @@ local function list_step()
         end
     end
     build.i = last + 1
-    if build.i > #comps then known, build = out, nil end
+    if build.i > #comps then listing.known, listing.build, listing.done = out, nil, os.clock() end
 end
 local function ahead_scan()
     ahead = {}
     local gl = ghost.location()
     if not gl then return end
-    for _, k in ipairs(known) do
+    for _, k in ipairs(listing.known) do
         if not pushed[k.id] then
             local d = util.dist(gl, k.loc)
             if d < AHEAD_M * 100 then ahead[#ahead + 1] = { id = k.id, comp = k.comp, d = d } end
@@ -1180,9 +1509,13 @@ local function ahead_scan()
     table.sort(ahead, function(a, b) return a.d > b.d end)
 end
 local function list_tick(dt)
-    list_in = list_in - dt
-    if build then util.safe(list_step, "loot.list")
-    elseif list_in <= 0 then list_in = role == "host" and LIST_EVERY or 15.0; util.safe(list_containers, "loot.list") end
+    -- (one copy keeps the list; the next takes over once that one's guest is gone)
+    local t = os.clock()
+    if listing.by ~= loot and t - (listing.at or -100) < 1.0 then return end
+    listing.by, listing.at = loot, t
+    listing.left = listing.left - dt
+    if listing.build then util.safe(list_step, "loot.list")
+    elseif listing.left <= 0 then listing.left = role == "host" and LIST_EVERY or 15.0; util.safe(list_containers, "loot.list") end
 end
 -- Guest: containers within NEAR_M are asked about every 2 s, so their host list is already here (fresh)
 -- when one is opened - the open then shows the host's items at once instead of correcting itself a moment later.
@@ -1191,7 +1524,7 @@ local function near_ask()
     local l
     pcall(function() l = util.vec(game.player():K2_GetActorLocation()) end)
     if not l then return end
-    for _, k in ipairs(known) do
+    for _, k in ipairs(listing.known) do
         local id = k.id
         if util.dist(l, k.loc) < NEAR_M * 100 and now - (asked_at[id] or -100) >= 2.0
                 and not (host_list[id] and now - (list_at[id] or -100) < 2.0) then
@@ -1216,8 +1549,11 @@ local function ahead_tick(dt)
 end
 
 function loot.guest_arriving()
-    pushed, push_q, ahead, ahead_scan_in, list_in = {}, {}, {}, 0.0, 0.0
+    pushed, push_q, ahead, ahead_scan_in = {}, {}, {}, 0.0
+    -- (several joining at once: a list made a moment ago does for them all)
+    listing.left = math.min(listing.left, os.clock() - (listing.done or -100) < 10 and 10.0 or 0.0)
     alias, rev, added_once, put_sent, ack = {}, {}, {}, {}, {}
+    paired_in, left_from, loot._refused = {}, {}, {}
     emptied, emptied_n = {}, 0
     log.info("loot: a guest is arriving - container contents will be sent again ahead of time")
 end
@@ -1318,6 +1654,7 @@ end
 local split_fn = function(self, FromComp, ToComp, ItemUID)
     util.safe(on_split, "loot.split", FromComp, ToComp, ItemUID)
 end
+loot._purify_fn = function(self, Receiver, Dropped) util.safe(loot._purified, "loot.purified", self, Receiver, Dropped) end
 local fill_fn = function(self, FromComp, ToComp, ItemUID, ToContainerUID)
     util.safe(on_fill, "loot.fill", FromComp, ToComp, ItemUID, ToContainerUID)
 end
@@ -1364,11 +1701,12 @@ local function retry_one(x, at, dt, old)
     if d and d > LOAD_R then return false end   -- that far its container isn't loaded here: no lookup
     local actor = find(x.id)
     if actor and comp_of(actor) then
-        log.info("loot: the container for a kept " .. (x.k == "A" and "put-in" or "take") .. (old and " from an earlier game" or "")
+        log.info("loot: the container for a kept " .. (loot._KIND[x.k] or "change") .. (old and " from an earlier game" or "")
             .. " is here now (" .. x.id .. ") - applying it")
         orphan = old and {} or nil
         local o = orphan
         if x.k == "A" then util.safe(apply_add, "loot.kept_add", x.p) elseif x.k == "N" then util.safe(apply_count, "loot.kept_count", x.p)
+        elseif x.k == "D" then util.safe(loot._apply_worn, "loot.kept_worn", x.p)
         else util.safe(apply, "loot.kept_take", x.p) end
         orphan = nil
         if o and o.failed then x.gone = true; return false end   -- (no room / not loaded: tried again next game)
@@ -1386,7 +1724,7 @@ local function retry_one(x, at, dt, old)
             log.warn("loot: a kept put-in is for " .. x.id .. ", not in this world - the other player keeps the item")
             refund_put(x.p)
         else
-            log.warn("loot: a kept " .. (x.k == "N" and "stack-up" or "take") .. " is for " .. x.id .. ", not in this world - dropped")
+            log.warn("loot: a kept " .. (loot._KIND[x.k] or "change") .. " is for " .. x.id .. ", not in this world - dropped")
         end
         return true
     end
@@ -1461,7 +1799,8 @@ function loot.tick(dt)
         -- (give_back ignores a take older than 120 s: kept, every take of the session piled up here)
         for k, t in pairs(sent_takes) do if now - t.at > 120 then sent_takes[k] = nil end end
         crumb.at("loot: hooks")
-        -- Blueprint hooks here are pre-hooks only (UE4SS 3.0.1 never runs the post callback).
+        -- Blueprint hooks take one callback here (UE4SS 3.0.1 never runs a second, "post" one). It runs after the game's
+        -- function (measured 2026-12-29 on BP_LootContainer OnExecuteInteract: the flag it flips was already flipped).
         util.ensure_hook(GENERATE, generate_fn)
         util.ensure_hook(REQUEST, request_fn)
         for _, c in ipairs(PREFETCH) do
@@ -1474,6 +1813,8 @@ function loot.tick(dt)
         util.ensure_hook(JIG_COMP .. ":SERVER_RequestSplitItem", split_fn)
         util.ensure_hook(JIG_COMP .. ":ServerFunc_HandleMoveToCapacityContainer", fill_fn)
         util.ensure_hook(JIG_COMP .. ":JigTryAddItemSomewhere", made_fn)
+        util.ensure_hook(loot._PURIFY, loot._purify_fn)
+        util.ensure_hook(loot._DUR, loot._worn_fn)
         uiremove.ensure_hook()
         util.ensure_hook(JIG_COMP .. ":HandleLocalRequestConsumeItem", consume_req_fn)
         for _, c in ipairs(MAIN) do
@@ -1485,9 +1826,11 @@ function loot.tick(dt)
         end
         if not shared() then
             alias, rev, added_once, put_sent, put_into, add_q, moved, move_q = {}, {}, {}, {}, {}, {}, {}, {}
+            paired_in, left_from, loot._refused, loot._back, loot._put_seq = {}, {}, {}, {}, {}
             pushed, push_q, host_list, opened, asked, synced, apply_q = {}, {}, {}, {}, {}, {}, {}
             pending, held, ack, main_by_class, first_seen = {}, {}, {}, {}, {}
             host_ack, recheck, reopened, list_at, asked_at, da_of = {}, {}, {}, {}, {}, {}
+            loot._waiting, loot._rolls_cls = {}, {}
         end
     end
     crumb.at("loot: moves/adds")
@@ -1496,8 +1839,10 @@ function loot.tick(dt)
     util.safe(flush_stacks, "loot.stacks")
     util.safe(flush_fills, "loot.fills")
     util.safe(flush_eaten, "loot.consumed")
+    util.safe(let_go, "loot.let_go")
     util.safe(flush_moves, "loot.moves")
     util.safe(flush_made, "loot.made")
+    util.safe(loot._flush_worn, "loot.worn")
     util.safe(flush_adds, "loot.adds")
     if role == "host" then
         crumb.at("loot: push")
@@ -1505,6 +1850,7 @@ function loot.tick(dt)
         crumb.at("loot: ahead")
         if ghost.get() then util.safe(ahead_tick, "loot.ahead", dt) end
     else
+        util.safe(loot._back_step, "loot.back")
         crumb.at("loot: near")
         list_tick(dt)
         near_in = near_in - dt
@@ -1542,21 +1888,21 @@ function loot.tick(dt)
         if k == "A " then util.safe(apply_add, "loot.apply_add", p)
         elseif k == "M " then util.safe(apply_move, "loot.apply_move", p)
         elseif k == "N " then util.safe(apply_count, "loot.apply_count", p)
+        elseif k == "D " then util.safe(loot._apply_worn, "loot.apply_worn", p)
         elseif k == "C " then take_contents(p)
         elseif k == "R " then
             if role ~= "host" and shared() then
                 local id, uid, da, s = p:match("^R (%S+) (%S+) (%S+) ?(%d*)$")
                 if id then
-                    held[id] = held[id] or {}
-                    held[id][uid] = true
                     -- the host never acks a refused action: was it my last one here, it no longer waits for one (the
                     -- host's lists stayed un-taken-over until some other action of mine there was acked)
                     if tonumber(s) and (pending[id] or 0) <= tonumber(s) then pending[id] = nil end
+                    -- (taken out and put in again since: this answers the earlier put, the later one has its own)
+                    if tonumber(s) and tonumber(s) < (loot._put_seq[uid] or 0) then return end
                     stats.rejected = (stats.rejected or 0) + 1
                     local name = (da:match("([%w_]+)$") or da):gsub("^DA_", "")
                     log.warn("loot: the host had no room for your " .. name .. " in " .. id .. " - it is only in your copy")
-                    require("mirror.notify").show("The host's copy of that container had no room for your " .. name ..
-                        ". Take it back out, or it stays only on your screen.", "bad", "loot_rejected")
+                    util.safe(loot._hand_back, "loot.hand_back", id, uid, name)
                 end
             end
         elseif k == "L " then
@@ -1582,14 +1928,29 @@ end
 
 -- Respawn/reload: the old world's objects are freed - drop them without touching them.
 local function forget_world()
-    main_cls, main_by_class, first_seen, known, build, da_of = {}, {}, {}, {}, nil, {}
+    main_cls, main_by_class, first_seen, da_of = {}, {}, {}, {}
+    listing.known, listing.build, listing.done = {}, nil, nil
     round_at, round_q, round_due = -1, nil, false
     repair_in = 8.0
+    loot._drop_waiting()
+    opened, left_from = {}, {}
+end
+-- What the hooks noted for the next frame (objects of the world as it was).
+function loot._drop_waiting()
+    eaten, stacks, fills, made, add_q, moved, move_q, push_q, loot._worn = {}, {}, {}, {}, {}, {}, {}, {}, {}
+end
+function loot._waiting_n() return #eaten + #stacks + #fills + #made + #add_q + #loot._worn end
+-- This copy stops (its guest left, or co-op ended): its hooks stay registered, and what they noted was all worked off
+-- in one frame when the slot was used again, maybe worlds later. The next start sends the containers anew.
+function loot.stop()
+    loot._on = false
+    loot._drop_waiting()
+    pushed, ahead, ahead_scan_in = {}, {}, 0.0
 end
 -- (tests: how many entries the per-item tables hold - a long session must not pile them up)
 function loot._sizes()
     local out = {}
-    for name, t in pairs({ alias = alias, rev = rev, added_once = added_once, da_of = da_of, count_seen = count_seen,
+    for name, t in pairs({ alias = alias, rev = rev, paired_in = paired_in, added_once = added_once, da_of = da_of, count_seen = count_seen,
                            put_sent = put_sent, put_into = put_into, sent_takes = sent_takes, emptied = emptied, later = later }) do
         local n = 0
         for _ in pairs(t) do n = n + 1 end
@@ -1601,6 +1962,11 @@ end
 function loot.init(c, r, s)
     game.on_world_reset(forget_world)
     cfg, role, session = c, r, s
+    loot._on = true
+    if role == "host" then
+        local ok, p = pcall(require, "mirror.peers")
+        if ok and type(p) == "table" and p.shared then listing = p.shared("loot_list", listing) end
+    end
     if cfg.loot_sync == false then role = "off" end
     log.info("loot: " .. (role == "off" and "off" or "container contents are shared (taken + put in)"))
 end

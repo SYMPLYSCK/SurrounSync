@@ -22,8 +22,8 @@ hostrules.LIST = {
       values = { { "off", "OFF" }, { "20", "20" }, { "40", "40" }, { "60", "60" }, { "100", "100" } }, default = "off" },
     { key = "loadsplit", label = "LOAD SPLITTING", hint = "Experimental: far apart, a friend's PC runs the zombies near them.",
       default = "off" },
-    { key = "players", label = "MAX PLAYERS", hint = "How many players fit in your world (you included).",
-      values = { { "2", "2" }, { "3", "3" }, { "4", "4" } }, default = "4" },
+    { key = "players", label = "MAX PLAYERS", hint = "You included. 6 players isn't performance tested: best PC hosts.",
+      values = { { "2", "2" }, { "3", "3" }, { "4", "4" }, { "5", "5" }, { "6", "6" } }, default = "6" },
     { key = "joins", label = "JOIN REQUESTS", hint = "Who gets in without you pressing ACCEPT.",
       values = { { "ask", "ASK ME" }, { "friends", "FRIENDS IN" }, { "all", "ALL IN" } }, default = "ask" },
     { key = "teleport", label = "TELEPORTS", hint = "Players can use /goto and /bring.", default = "on" },
@@ -61,11 +61,26 @@ end
 local own_file = function() return link.dir and (link.dir() .. FILE) end
 local file = own_file
 
+-- Every settings file and every Realm's rules from before 6 players say "players 4": the most there was, and the
+-- default. Read as a limit it would keep all of them at 4 without anyone having chosen it, so there it means the most
+-- there is now. Ours carry PMAX, so a 4 picked today stays a 4. (Older games skip a key they don't know.)
+local PMAX = "pmax 6"
+local function pairs_of(s, pattern)
+    local list, new = {}, false
+    for k, v in (s or ""):gmatch(pattern) do
+        if k == "pmax" then new = true else list[#list + 1] = { k, v } end
+    end
+    if not new then
+        for _, e in ipairs(list) do if e[1] == "players" and e[2] == "4" then e[2] = by_key.players.default end end
+    end
+    return list
+end
+
 local function load()
     for _, o in ipairs(hostrules.LIST) do mine[o.key] = o.default end
     local p = file()
-    local s = p and require("mirror.fs").read(p) or ""
-    for k, v in s:gmatch("(%w+)%s+(%w+)") do
+    for _, e in ipairs(pairs_of(p and require("mirror.fs").read(p), "(%w+)%s+(%w+)")) do
+        local k, v = e[1], e[2]
         local o = by_key[k]
         if o and valid(o, v) then mine[k] = v
         elseif o and v == "on" and o.key == "itemclean" then mine[k] = "20" end   -- (the old on/off file)
@@ -78,12 +93,14 @@ local function save()
     if not p then return end
     local out = {}
     for _, o in ipairs(hostrules.LIST) do out[#out + 1] = o.key .. " " .. mine[o.key] .. "\n" end
+    out[#out + 1] = PMAX .. "\n"
     if not require("mirror.fs").write(p, table.concat(out)) then log.warn("hostrules: couldn't save " .. p) end
 end
 
 local function encode(t)
     local parts = {}
     for _, o in ipairs(hostrules.LIST) do parts[#parts + 1] = o.key .. " " .. t[o.key] end
+    parts[#parts + 1] = PMAX
     return table.concat(parts, " ")
 end
 
@@ -91,9 +108,9 @@ end
 local function parse(s, base)
     local t = {}
     for _, o in ipairs(hostrules.LIST) do t[o.key] = (base and base[o.key]) or o.default end
-    for k, v in (s or ""):gmatch("(%w+) (%w+)") do
-        local o = by_key[k]
-        if o and valid(o, v) then t[k] = v end
+    for _, e in ipairs(pairs_of(s, "(%w+) (%w+)")) do
+        local o = by_key[e[1]]
+        if o and valid(o, e[2]) then t[e[1]] = e[2] end
     end
     return t
 end

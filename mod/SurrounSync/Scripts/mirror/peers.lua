@@ -1,6 +1,6 @@
 -- More than two players. The co-op modules were written for one other player; every further player gets
 -- its own copy of them ("instance"), so each one keeps its own ghost, link, look, join and sync state:
---   host:  guest 1 uses the normal modules (the two-player files host/guest), guests 2 and 3 get a full copy
+--   host:  guest 1 uses the normal modules (the two-player files host/guest), guests 2 to 5 get a full copy
 --          each (files to<slot>/from<slot>) - every guest has its own join, ghost and zombie snapshot.
 --   guest: the host uses the normal modules; every other guest gets a "mate" copy of only the modules that
 --          show a player (ghost, look, animations, shots, lights, name tag, PvP, voice, chat). Their world
@@ -30,6 +30,8 @@ local SHARED = {
     meds = true,
     -- the treat menu and the line under the crosshair: one on the screen, whichever copy shows it (treat.lua)
     treatmenu = true,
+    -- one way into the bridge's memory per game: every copy's files go through it (link_mem.lua)
+    link_mem = true,
 }
 -- What a mate instance (another guest, seen from a guest) gets its own copy of; the rest is the host link's.
 local PRESENCE = {
@@ -211,7 +213,7 @@ function peers.instances() local out = {}; for _, t in ipairs(order) do out[#out
 
 local roster_text, read_in = nil, 0.0
 local main_out = { host = "host", guest = "guest" }
--- player slots (host 0, guests 1-3) from the roster; without one, the two-player layout
+-- player slots (host 0, guests 1-5) from the roster; without one, the two-player layout
 local my_slot, main_slot
 function peers.my_slot() return my_slot or (role == "guest" and 1 or 0) end
 -- Steam ids from the roster: mine, the main link's player, and everyone in co-op with me ({ id=, name= })
@@ -262,7 +264,7 @@ end
 
 local function read_roster()
     local link = require("mirror.link")
-    local s = read_file(link.dir() .. "\\mirror_roster.txt")
+    local s = require("mirror.link_mem").read("mirror_roster.txt", link.dir())
     if not s or s == roster_text or not s:find("END\n", 1, true) then return end
     -- written while the bridge still had my old role (a guest who just became host): its players aren't mine -
     -- the old host in slot 0 started a copy that wrote the guest's pose file (player report 2026-10-29)

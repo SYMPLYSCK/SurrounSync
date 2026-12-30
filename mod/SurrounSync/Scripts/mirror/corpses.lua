@@ -86,7 +86,8 @@ local function comp_of(z)
     return util.valid(c) and c or nil
 end
 
-local function shared() return role == "host" or (session and session.in_world()) end
+local on = true   -- (corpses.stop: co-op ended or this copy's guest left; the hooks still fire)
+local function shared() return on and (role == "host" or (session and session.in_world())) end
 
 -- 4 players: the host has a copy of this module per guest (peers.lua), each with its own zombie ids.
 --  * Only the main copy turns the host's own takes/put-ins (hooks) into messages; it hands them to the other
@@ -108,6 +109,25 @@ local function hooks_here()
 end
 local function relay(fn)
     if role == "host" and peers().relay then peers().relay("mirror.corpses", corpses, fn) end
+end
+-- Host, another guest's copy: does my guest have this body?
+function corpses.has_body(z)
+    local id = role == "host" and shared() and zombies.host_id_of(z)
+    return id and sent[id] == true or false
+end
+-- The number this copy's other game knows a body by, and whether any other game has it. On the host the two differ:
+-- its first guest may have left or be far from a body the others stand at (DBG-20261229-005: the change was dropped
+-- then, the others kept seeing what the host had taken, and each of their takes was refused).
+local function body_id(z)
+    if role ~= "host" then
+        local id = zombies.copy_id_of(z)
+        return id, id ~= nil
+    end
+    local id = zombies.host_id_of(z)
+    if id then return id, true end
+    local any = false
+    relay(function(m) any = any or m.has_body(z) end)
+    return nil, any
 end
 
 -- Guest: the host's list for a body follows every take and put-in, so applying it again (1 s / 4 s after
@@ -334,8 +354,8 @@ end
 local function on_removed(self, ItemRemovedInfo)
     if not hooks_here() then return end
     local z = self:get()
-    local id = role == "host" and zombies.host_id_of(z) or zombies.copy_id_of(z)
-    if not id then return end
+    local id, known = body_id(z)
+    if not known then return end
     local da, n, uid
     pcall(function() da = jig.full_path(ItemRemovedInfo:get()[INFO][ITEM_ID]) end)
     pcall(function() n = tonumber(ItemRemovedInfo:get()[INFO][COUNT]) end)
@@ -343,9 +363,29 @@ local function on_removed(self, ItemRemovedInfo)
     if da then takes[#takes + 1] = { z = z, id = id, da = da, n = n, uid = uid } end
 end
 
+-- Guest: uid -> when I took it off a body (a move into the bag keeps the uid): what "give it back" means first
+local my_takes, my_takes_n = {}, 0
+-- Host, per guest: "<body> <item>" -> when somebody else took such an item off it. This guest's take of one that isn't
+-- there then came a moment later for certain ("G .. *"); without it the refusal may be wrong (DBG-20261229-005).
+local others, others_n, OTHERS_S = {}, 0, 30
+local function others_took(id, da)
+    if role ~= "host" or not id then return end
+    if others_n > 300 then
+        others_n = 0
+        for k, at in pairs(others) do if zombies.now() - at > OTHERS_S then others[k] = nil else others_n = others_n + 1 end end
+    end
+    others[id .. " " .. da], others_n = zombies.now(), others_n + 1
+end
 local function flush_takes()
     if #takes == 0 then return end
     for _, tk in ipairs(takes) do
+        if role ~= "host" and tk.uid then
+            if my_takes_n > 200 then
+                my_takes_n = 0
+                for u, at in pairs(my_takes) do if zombies.now() - at > 120 then my_takes[u] = nil else my_takes_n = my_takes_n + 1 end end
+            end
+            my_takes[tk.uid], my_takes_n = zombies.now(), my_takes_n + 1
+        end
         -- (the UI's no-room removal: its marker hook runs after these events, so it's checked here, a frame on)
         local comp = not uiremove.is(tk.uid) and util.valid(tk.z) and comp_of(tk.z)
         if comp then
@@ -359,10 +399,13 @@ local function flush_takes()
                 took = math.min(took or math.huge, math.max(0, before - left))
                 if took == math.huge then took = nil end
             end
-            channel:send(string.format("T %d %s %d", tk.id, tk.da, left) .. (took and took > 0 and (" " .. took) or ""))
-            stats.took = stats.took + 1
-            list_took(tk.id, tk.da, left, true)
-            forget_added(tk.id, comp, tk.da)
+            if tk.id then
+                channel:send(string.format("T %d %s %d", tk.id, tk.da, left) .. (took and took > 0 and (" " .. took) or ""))
+                stats.took = stats.took + 1
+                others_took(tk.id, tk.da)
+                list_took(tk.id, tk.da, left, true)
+                forget_added(tk.id, comp, tk.da)
+            end
             relay(function(m) m.relay_take(tk.z, tk.da) end)
         end
     end
@@ -371,23 +414,43 @@ end
 
 -- Host: the guest took more than this body still has (the host or another guest took it at the same moment):
 -- both had it. The host's world decides - the guest gives the surplus back ("G").
-local function give_back(da, n)
+local function give_back(da, n, sure)
     local pc
     pcall(function() pc = require("mirror.game").player().BP_JigMultiplayer end)
     if not util.valid(pc) then return end
     local name = (da:match("([%w_]+)$") or "item"):gsub("^DA_", "")
     local done = 0
-    for _, h in ipairs(jig.contents_of(pc)) do
-        if done >= n then break end
-        if h.da == da and not h.parent then
-            local k = math.min(n - done, h.count or 1)
-            set_applying(true)
-            local ok = jig.take(pc, h.uid, k, h.count or 1)
-            set_applying(false)
-            if ok then done = done + k end
+    -- the very items first; then ones like them that are just things: nothing worn or in hand, nothing with things in
+    -- it (the player's own backpack or loaded gun went for the one it had taken)
+    local items, holds, slots, list, bagged = jig.contents_of(pc), {}, jig.in_slots(pc), {}, {}
+    for _, h in ipairs(items) do if h.parent then holds[h.parent] = true end end
+    for i, h in ipairs(items) do
+        local at = h.da == da and my_takes[h.uid]
+        if at and zombies.now() - at > 120 then at = nil end
+        -- (filled and kept for a while: what is in it is the player's by now)
+        local used = holds[i] and not (at and zombies.now() - at <= 10)
+        if h.da ~= da or used then   -- (not one to give back)
+        elseif not h.parent then
+            if at then table.insert(list, 1, h) elseif not slots[h.uid] then list[#list + 1] = h end
+        -- out of a bag, where most takes go, only when the host is sure somebody else has it: the very item, or the
+        -- stack it went onto (it stayed there, twice in the world: kit 2026-12-29, the same for containers)
+        elseif sure and items[h.parent] and jig.is_bag(items[h.parent].da) then
+            if at then table.insert(bagged, 1, h) elseif not slots[h.uid] and (h.count or 1) > n then bagged[#bagged + 1] = h end
         end
     end
-    log.warn(string.format("corpses: took %d %s from a body someone else looted at the same moment - gave back %d (no duplicate)", n, name, done))
+    for _, h in ipairs(bagged) do list[#list + 1] = h end
+    for _, h in ipairs(list) do
+        if done >= n then break end
+        local k = math.min(n - done, h.count or 1)
+        set_applying(true)
+        local ok = jig.take(pc, h.uid, k, h.count or 1)
+        set_applying(false)
+        if ok then done = done + k end
+    end
+    -- (not sure: only what lies loose is taken back. What went into a bag or a pocket stays, twice in the world then -
+    -- better than taking a player's things on a refusal that may be wrong, DBG-20261229-005)
+    log.warn(string.format("corpses: took %d %s from a body someone else looted at the same moment - gave back %d%s", n, name, done,
+        done < n and string.format(", %d kept (in a bag or not found): both players have it", n - done) or " (no duplicate)"))
     if done > 0 then require("mirror.notify").show("Someone else took that " .. name .. " at the same moment - they keep it.", "info") end
 end
 
@@ -399,7 +462,10 @@ local function apply_take(id, da, left, took)
     if role == "host" and took and took > 0 then
         local have = jig.count_of_item(comp, da)
         if have < took then
-            channel:send(string.format("G %d %s %d", id, da, took - have))
+            local sure = zombies.now() - (others[id .. " " .. da] or -1000) < OTHERS_S
+            channel:send(string.format("G %d %s %d", id, da, took - have) .. (sure and " *" or ""))
+            log.info(string.format("corpses: the other player took %d %s from zombie %d - only %d here, they are told to give %d back",
+                took, da:match("[^%.]+$") or da, id, have, took - have))
             left = 0
         else
             -- what the guest took comes off what is here: down to its "left" kept the host's own take of the same
@@ -423,8 +489,8 @@ end
 -- and the host's list put the ammo back on the copy - every merge duplicated it (same as the nails, 2026-10-25).
 function corpses.stack_take(z, da)
     if not hooks_here() or not util.valid(z) then return false end
-    local id = role == "host" and zombies.host_id_of(z) or zombies.copy_id_of(z)
-    if not id then return false end
+    local id, known = body_id(z)
+    if not known then return false end
     takes[#takes + 1] = { z = z, id = id, da = da, n = nil }
     return true
 end
@@ -435,6 +501,7 @@ function corpses.relay_take(z, da)
     local id = zombies.host_id_of(z)
     local comp = id and sent[id] and util.valid(z) and comp_of(z)
     if not comp then return end
+    others_took(id, da)
     channel:send(string.format("T %d %s %d", id, da, jig.count_of_item(comp, da)))
     stats.took = stats.took + 1
 end
@@ -506,8 +573,8 @@ local item_removed_fn = function(self, ItemUID, FromUID, ToContainer, To)
     util.safe(function()
         if not hooks_here() then return end
         local z = self:get()
-        local id = role == "host" and zombies.host_id_of(z) or zombies.copy_id_of(z)
-        if not id then return end
+        local id, known = body_id(z)
+        if not known then return end
         local uid, to
         pcall(function() uid = jig.uid_str(ItemUID:get()) end)
         pcall(function() to = To:get() end)
@@ -526,21 +593,23 @@ local item_added_fn = function(self, ItemUID)
     util.safe(function()
         if not hooks_here() then return end
         local z = self:get()
-        local id = role == "host" and zombies.host_id_of(z) or zombies.copy_id_of(z)
-        local comp = z and comp_of(z)
-        if not (id and comp) then return end
+        local id, known = body_id(z)
+        local comp = known and comp_of(z)
+        if not comp then return end
         local uid
         pcall(function() uid = jig.uid_str(ItemUID:get()) end)
-        if not uid or was_added(id, uid) then return end
+        if not uid or (id and was_added(id, uid)) then return end
         local it, inside_s = item_of(comp, uid)
         if not it then return end
-        mark_added(id, uid, it.da)
-        channel:send(add_line(id, uid, it, inside_s))
-        list_added(id, it.da, it.count, it.dx, it.dy, { slot = it.slot, cell = it.cell, rot = it.rot }, inside_s,
-            jig.count_of_item(comp, it.da))
+        if id then
+            mark_added(id, uid, it.da)
+            channel:send(add_line(id, uid, it, inside_s))
+            list_added(id, it.da, it.count, it.dx, it.dy, { slot = it.slot, cell = it.cell, rot = it.rot }, inside_s,
+                jig.count_of_item(comp, it.da))
+        end
         relay(function(m) m.relay_add(z, uid) end)
-        log.info(string.format("corpses: put %s x%d into zombie %d's corpse - telling the other game",
-            it.da:match("[^%.]+$") or it.da, it.count, id))
+        log.info(string.format("corpses: put %s x%d into %s corpse - telling the other game",
+            it.da:match("[^%.]+$") or it.da, it.count, id and ("zombie " .. id .. "'s") or "a"))
     end, "corpses.item_added")
 end
 
@@ -677,8 +746,8 @@ function corpses.tick(dt)
             local id = p:match("^X (%d+)$")
             if id then util.safe(apply_body_gone, "corpses.body_gone", tonumber(id)) end
         elseif k == "G" and role ~= "host" then
-            local _, da, n = p:match("^G (%d+) (%S+) (%d+)$")
-            if da then util.safe(give_back, "corpses.give_back", da, tonumber(n)) end
+            local _, da, n, sure = p:match("^G (%d+) (%S+) (%d+) ?(%*?)$")
+            if da then util.safe(give_back, "corpses.give_back", da, tonumber(n), sure == "*") end
         elseif k == "A" then
             local id, uid, da, n, dx, dy, cell, rot, slot, inside =
                 p:match("^A (%d+) (%S+) (%S+) (%-?%d+) (%S+) (%S+) (%-?%d+):(%d):(%-?%d+) ?(%S*)$")
@@ -697,8 +766,15 @@ function corpses.status()
         stats.missing > 0 and (" (" .. stats.missing .. " items missing)") or "", stats.took, stats.taken)
 end
 
+-- (what the hooks noted for the next frame goes too: worked off at the next start, it was about bodies long gone)
+function corpses.stop()
+    on = false
+    takes, consume_q, consumed_da, others, others_n = {}, {}, {}, {}, 0
+end
+
 function corpses.init(c, r, z, s)
     cfg, role, zombies, session = c, r, z, s
+    on = true
     if cfg.corpse_loot_sync == false then role = "off" end
     if role == "guest" then zombies.set_copy_hooks(spawn_gate, on_spawned) else zombies.set_copy_hooks(nil, nil) end
     log.info("corpses: " .. (role == "off" and "off" or "zombie loot is the same for both players"))

@@ -2,6 +2,7 @@
 -- goes through SurrounSyncBridge.exe; for testing, two games on one PC use plain files.
 
 local log = require("mirror.log")
+local mem = require("mirror.link_mem")
 
 local link = {}
 
@@ -32,7 +33,11 @@ function link.configure(c)
     kind = (c.transport == "steam") and "steam" or "file"
     backend = require("mirror.link_file")
     if backend.configure then backend.configure(c) end
+    -- (link_memory = false in config.lua, or SURROUNSYNC_NO_MEM=1: the bridge is reached through files only)
+    mem.configure(app_dir(), kind == "steam" and c.link_memory ~= false and os.getenv("SURROUNSYNC_NO_MEM") ~= "1")
 end
+-- a file the bridge writes for this game, wherever it is now
+local function bridge_file(name) return mem.read(name, app_dir()) end
 
 function link.kind() return kind end
 function link.same_clock() return kind == "file" end
@@ -42,6 +47,10 @@ local last_role_cmd = nil
 local after_restart = nil
 local function cmd_path() return app_dir() .. "\\mirror_bridge_cmd.txt" end
 local function flush_cmds()
+    -- (first the ones a bridge that stopped answering never took)
+    local back = mem.lost_cmds()
+    for i = back and #back or 0, 1, -1 do table.insert(cmd_queue, 1, back[i]) end
+    while cmd_queue[1] and mem.cmd(cmd_queue[1]) do table.remove(cmd_queue, 1) end
     if #cmd_queue == 0 then return end
     local busy = io.open(cmd_path(), "rb")
     if busy then busy:close(); return end
@@ -64,6 +73,8 @@ end
 function link.restart_bridge(extra)
     if kind ~= "steam" or not auto then return false end
     cmd_queue = {}
+    mem.forget()
+    mem.lost_cmds()
     os.remove(cmd_path())
     os.remove(app_dir() .. "\\mirror_lobby.txt")
     local role = bridge_role
@@ -104,6 +115,7 @@ function link.open(role, peer_id, t)
     end
     tags = t
     own_blobs = {}
+    if not t then mem.new_session() end   -- (the main link opens first, the other guests' after it)
     kept, keep_in = {}, KEEP_S
     local a, b = backend.open(role, t)
     bridge_role = role
@@ -125,6 +137,7 @@ function link.open(role, peer_id, t)
 end
 
 function link.tick(dt)
+    mem.tick()
     resend_after_restart()
     flush_cmds()
     now = now + dt
@@ -237,8 +250,8 @@ local clock_off, clock_read_at = 0, -100
 function link.peer_age(stamp)
     if kind == "steam" and now - clock_read_at > 2 then
         clock_read_at = now
-        local f = io.open(app_dir() .. (tags and ("\\mirror_clock_offset_" .. tags.out .. ".txt") or "\\mirror_clock_offset.txt"), "r")
-        if f then clock_off = tonumber(f:read("*a")) or clock_off; f:close() end
+        local s = bridge_file(tags and ("mirror_clock_offset_" .. tags.out .. ".txt") or "mirror_clock_offset.txt")
+        clock_off = tonumber(s or "") or clock_off
     end
     if kind ~= "steam" then return os.time() - stamp end
     return os.time() - (stamp + clock_off) - 2
@@ -281,16 +294,14 @@ function link.lobby()
     if kind ~= "steam" or not auto then return nil end
     if now - lobby_read < 1 then return lobby end
     lobby_read = now
-    local f = io.open(app_dir() .. "\\mirror_lobby.txt", "r")
-    if not f then
+    local s = bridge_file("mirror_lobby.txt")
+    if not s then
         -- the bridge replaces the file (File.Replace): a read in that moment is denied - keep the last lobby a while
         lobby_miss = lobby_miss or now
         if now - lobby_miss >= 3 then lobby = nil end
         return lobby
     end
     lobby_miss = nil
-    local s = f:read("*a") or ""
-    f:close()
     if not s:find("\nEND\n", 1, true) then return lobby end
     local l = { hosts = {}, requests = {}, allowed = 0, servers = {} }
     for line in s:gmatch("[^\n]+") do
@@ -374,8 +385,8 @@ local last_status, status_ok_at = nil, -100
 function link.status()
     local s = kind
     if kind == "steam" and bridge_role then
-        local f = io.open(app_dir() .. "\\mirror_bridge_status_" .. out_tag() .. ".txt", "r")
-        if f then s = f:read("*a") or s; f:close(); last_status, status_ok_at = s, os.clock()
+        local got = bridge_file("mirror_bridge_status_" .. out_tag() .. ".txt")
+        if got then s = got; last_status, status_ok_at = s, os.clock()
         elseif last_status and os.clock() - status_ok_at < 10 then s = last_status
         else s = "steam: bridge not reporting (not running?)" end
     end
@@ -390,10 +401,9 @@ local peer_name, name_read_at = nil, -100
 function link.peer_name()
     if kind == "steam" and bridge_role and now - name_read_at > 2 then
         name_read_at = now
-        local f = io.open(app_dir() .. "\\mirror_peer_" .. out_tag() .. ".name", "r")
-        if f then
-            local s = (f:read("*a") or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            f:close()
+        local got = bridge_file("mirror_peer_" .. out_tag() .. ".name")
+        if got then
+            local s = got:gsub("^%s+", ""):gsub("%s+$", "")
             peer_name = (s ~= "" and s ~= "[unknown]") and s or nil
         end
     end
@@ -402,11 +412,10 @@ end
 
 function link.bridge_alive()
     if kind ~= "steam" then return nil end
-    local name = (auto or not bridge_role) and "mirror_lobby.txt" or ("mirror_bridge_status_" .. out_tag() .. ".txt")
-    local f = io.open(app_dir() .. "\\" .. name, "rb")
-    if not f then return false end
-    local s = f:read("*a") or ""
-    f:close()
+    local s = bridge_file((auto or not bridge_role) and "mirror_lobby.txt" or ("mirror_bridge_status_" .. out_tag() .. ".txt"))
+    -- (in memory it answers every tenth of a second, or it isn't on)
+    if mem.on() then return true end
+    if not s then return false end
     -- the lobby's own "time" line first: it also holds Steam and server names, and one like "Base at 2" read as
     -- the time made a running bridge look dead and restarted it every 30 s (players' "connection program stopped")
     local t = tonumber(s:match("\ntime (%d+)\n") or s:match(".* peer_game %S+ at (%d+)") or "")

@@ -12,12 +12,22 @@
 -- the other guests (peers.relay). A refill (Difficulty.Refill: the game that opened it runs the container's
 -- Bind_Refill when its timer ends, which clears ContainerLooted and puts the magnifier back - decompiled; nothing
 -- re-locks) goes the same way as "R <id>": the other game runs Bind_Refill on its copy, so it is searchable there
--- too and its next search is sent again.
+-- too and its next search is sent again. The host also has the game clear an empty one, so that new loot is rolled.
+-- Storage: the option on a searched BP_LootContainer that marks it for storage (MarkedAsStorageContainer; the two
+-- masters above don't have it) is what keeps that refill off it: ProcessRefillContainer empties every container whose
+-- DoesContainerRefillLoot? is true, and the mark turns that off. It was only set in the game of the player who picked
+-- it: a guest's storage was an ordinary container on the host, whose refill emptied it for everyone (seen in two games
+-- 2026-12-29; player report 2026-12-26 "dragging items in storages and the items keep disappearing"). It goes over as
+-- "M <id>" / "U <id>" (unmarked); a 1.2.1 or older game ignores both. A mark waits until its container is here and has
+-- kept it; the host's wait on disk with their world, as the put-ins kept for such a container do (loot.lua). The host
+-- answers a guest's mark with the same one: both changing it at once end on the host's last word.
 
 local log = require("mirror.log")
+local fs = require("mirror.fs")
 local util = require("mirror.util")
 local game = require("mirror.game")
 local events = require("mirror.events")
+local jig = require("mirror.jig")
 local peers = require("mirror.peers")
 
 local looted = {}
@@ -42,7 +52,20 @@ local refills = {}        -- addr -> { a = actor, t = until }: Bind_Refill ran h
 local applying = false    -- running Bind_Refill on the other game's say-so (its hook here is not a refill of mine)
 local later = {}          -- id -> time it came (its container not found here yet)
 local n_later = 0
-local stats = { sent = 0, set = 0, later = 0, gave_up = 0, refills_sent = 0, refilled = 0 }
+local MARK_OPTION = "Jig.InteractOptions.Option2"
+local marks = {}          -- addr -> actor: its storage mark was changed here, told on the next tick
+-- The other game's marks: id -> { v = true/false, t = when it was seen on the container here, n = times set }. One stays
+-- until the container has kept it MARK_HOLD_S (its own save data can come in after BeginPlay and take it off again),
+-- however long the container isn't here: the items in it depend on it.
+local MARK_HOLD_S = 10.0
+local MARK_TRIES = 5
+local MARKS_FILE, MARKS_MAX = "mirror_coop_storage_marks.txt", 500   -- "<world>\t<id>\t<1|0>" lines; the most per world
+local wait_mem = {}       -- a guest's (its world is a copy of the host's), or the host's before its world has a name
+local wait = wait_mem     -- the table of the world played now (the host's: one of kept.by)
+local kept = nil          -- shared by the 3-4 player copies: { by = { [world] = wait table }, loaded, due }
+local wait_in, wait_ok, wait_mine = 0.0, true, true   -- (next look at which world it is; known; this copy sets them)
+local marks_in = 0.0      -- s to the next try of the waiting marks
+local stats = { sent = 0, set = 0, later = 0, gave_up = 0, refills_sent = 0, refilled = 0, marks_sent = 0, marked = 0 }
 -- My refills wait here and go out REFILL_RATE a second: the game refills its containers all at once (~2000), and the
 -- channel drops what the other game hasn't confirmed past 512 - the oldest searches and refills were lost (report
 -- 2026-12-19, "looted has more unread messages than it keeps" every refill). A search sent meanwhile cancels its refill.
@@ -77,22 +100,31 @@ local ix = { by_id = {}, by_cls = {}, by_addr = {}, pass = nil, on = false, read
              missed = false, walk_at = 0.0, gap = WALK_S, replay = {}, n_replay = 0, replay_go = false, replaying = false }
 local inbox, inbox_i = {}, 1   -- what came, applied from inbox_i on (held while I'm not in their world, KEEP_MAX)
 
+local ix_drop
 local function ix_add(o)
     local a = util.addr(o)
-    if not a or ix.by_addr[a] or not util.valid(o) then return end
+    local had = a and ix.by_addr[a]
+    if not a or (had and had.a == o) or not util.valid(o) then return end
     local ok, id = pcall(id_of, o)
     local cls, x, y, z
     if ok and id then cls, x, y, z = id:match(ID_RX) end
     if not cls then return end
+    -- (containers have no EndPlay of their own, so their end isn't told, util.lua hook_end_play: the address of one that
+    -- went with its camp can be a new container's by now - under the old one's id it was never found)
+    if had then
+        if had.id == id then had.a = o; return end
+        ix_drop(a)
+    end
     local e = { a = o, addr = a, id = id, cls = cls, x = tonumber(x), y = tonumber(y), z = tonumber(z) }
     ix.by_addr[a] = e
     if not ix.by_id[id] then ix.by_id[id] = e end
+    if wait[id] then marks_in = 0 end   -- (before its refill timer can end)
     local c = ix.by_cls[cls]
     if not c then c = {}; ix.by_cls[cls] = c end
     c[a] = e
     return true
 end
-local function ix_drop(a)
+ix_drop = function(a)
     local e = ix.by_addr[a]
     if not e then return end
     ix.by_addr[a] = nil
@@ -130,7 +162,7 @@ local function ix_step()
                     else ix.gap = math.min(ix.gap * 2, WALK_MAX_S) end
                     if ix.n_replay > 0 then ix.replay_go = true end   -- (the refills that missed: once more)
                 end
-                if n_later > 0 then retry_in = 0 end   -- (what waits for a container: looked for in the new table)
+                retry_in, marks_in = 0, 0   -- (what waits: looked for in the new table)
                 return
             end
             local w0 = util.walks
@@ -199,6 +231,165 @@ local function on_refill(self)
 end
 local refill_fn = function(self) util.safe(on_refill, "looted.refill", self) end
 
+-- (a container without the option has no such property: UE4SS gives an empty object for it, not nil)
+local function is_marked(a)
+    local v
+    pcall(function() v = a.MarkedAsStorageContainer end)
+    return v == true
+end
+
+-- The storage option picked on a container here (Option1 opens it). The game flips the mark only on a searched one.
+-- Seen in game 2026-12-29: this hook runs after the game's function, so the mark is already the new one here and there
+-- is nothing to compare it with; it is read on the next tick, right whichever of the two runs first.
+local function on_option(self, _, option)
+    local a, tag
+    pcall(function() a = self:get(); tag = option:get().TagName:ToString() end)
+    if tag ~= MARK_OPTION then return end
+    local k = util.valid(a) and util.addr(a)
+    if k and is_looted(a) then marks[k] = a end
+end
+local option_fn = function(self, actor, option) util.safe(on_option, "looted.option", self, actor, option) end
+
+local function refills_on()
+    local v
+    pcall(function()
+        v = util.cdo("/Script/Engine.Default__KismetSystemLibrary"):GetConsoleVariableBoolValue("Difficulty.Refill")
+    end)
+    return v == true
+end
+
+-- The container on that very spot (2 steps of 10 cm for rounding), else nil and it is looked for again. find also gives
+-- a neighbour of the same kind within a meter while the one meant isn't here: a mark on that one left the real storage
+-- to the refill, and an unmark took a neighbour's off (review R2, 2026-12-29).
+local function find_spot(id)
+    local a = find(id)
+    if not util.valid(a) then return nil end
+    local ok, got = pcall(id_of, a)
+    local cls, x, y, z = id:match(ID_RX)
+    local cls2, x2, y2, z2
+    if ok and got then cls2, x2, y2, z2 = got:match(ID_RX) end
+    if cls and cls == cls2 and math.abs(x - x2) <= 2 and math.abs(y - y2) <= 2 and math.abs(z - z2) <= 2 then return a end
+    ix.missed = true
+    ix_need()
+    return nil
+end
+
+local function kept_t()
+    if kept then return kept end
+    local init = { by = {}, loaded = false }
+    local ok, t = pcall(function() return peers.shared("storage_marks", init) end)
+    kept = ok and type(t) == "table" and t or init
+    return kept
+end
+local function marks_path()
+    local ok, d = pcall(function() return require("mirror.localdir").get() end)
+    return ok and d and (d .. "\\" .. MARKS_FILE) or nil
+end
+local function load_marks()
+    local k = kept_t()
+    if k.loaded then return end
+    local path = marks_path()
+    if not path then return end
+    k.loaded = true
+    local n = 0
+    for line in (fs.read(path) or ""):gmatch("[^\r\n]+") do
+        local w, id, v = line:match("^([^\t]+)\t(%S+)\t([01])$")
+        if w and id:match(ID_RX) then
+            k.by[w] = k.by[w] or {}
+            if not k.by[w][id] then k.by[w][id], n = { v = v == "1" }, n + 1 end
+        end
+    end
+    if n > 0 then log.info("looted: " .. n .. " storage mark(s) from an earlier game wait for their container") end
+end
+local function save_marks()
+    if role ~= "host" or wait == wait_mem then return end
+    local k, path = kept_t(), marks_path()
+    if not (path and k.loaded) then return end
+    local out = {}
+    for w, t in pairs(k.by) do
+        for id, e in pairs(t) do out[#out + 1] = w .. "\t" .. id .. "\t" .. (e.v and "1" or "0") .. "\n" end
+    end
+    table.sort(out)
+    if not fs.write(path, table.concat(out)) then
+        log.error("looted: couldn't write " .. path .. " - waiting storage marks are only in memory until the game closes")
+    end
+end
+-- Which world's marks wait is known; s to the next look. While the host's level loads its world has no name: what comes
+-- then is about the world the guest still sees, the last one, and nothing is set on the new one's containers.
+local function pick_wait()
+    local w = role == "host" and util.world_key(session) or nil
+    if w and w:find("[\t\r\n]") then w = nil end
+    if role ~= "host" then
+        wait, wait_ok = wait_mem, true
+    elseif not w then
+        wait_ok = wait == wait_mem
+    else
+        load_marks()
+        local k = kept_t()
+        k.by[w] = k.by[w] or {}
+        wait, wait_ok = k.by[w], true
+        if next(wait_mem) then
+            for id, e in pairs(wait_mem) do wait[id] = e end
+            wait_mem = {}
+            save_marks()
+        end
+    end
+    wait_mine = true
+    if wait ~= wait_mem then
+        local ok, m = pcall(function() return peers.main("mirror.looted") end)
+        wait_mine = not ok or m == nil or m == looted
+    end
+    return (w or role ~= "host") and 2.0 or 0.2
+end
+
+-- the other game's mark: waits here first, whether its container is loaded or not
+local function note(id, v)
+    if not id:match(ID_RX) then return end
+    local e = wait[id]
+    if not e then
+        local n = 0
+        for _ in pairs(wait) do n = n + 1 end
+        if n >= MARKS_MAX then
+            log.every("looted.marks_full", 30, "looted: too many storage marks wait for containers not loaded here - dropped " .. id)
+            return
+        end
+    end
+    wait[id] = { v = v }
+    if not e or e.v ~= v then save_marks() end
+    marks_in = 0
+    if kept then kept.due = true end   -- (the copy that sets them may be another one)
+end
+
+-- the other player's storage mark: ours the same way the game's option does it
+local function set_mark(a, id, v)
+    local ok = pcall(function() a.MarkedAsStorageContainer = v end)
+    local ok2 = pcall(function() a.BP_JigMultiplayer["DoesContainerRefillLoot?"] = not v and refills_on() end)
+    if v and not is_looted(a) then pcall(function() a.ContainerLooted = true end) end   -- (only a searched one has the option)
+    stats.marked = stats.marked + 1
+    log.info("looted: " .. id .. (v and " marked for storage by the other player - no refill empties it here either"
+        or " no longer storage for the other player - it refills here again") .. (ok and ok2 and "" or " - FAILED"))
+end
+
+local function retry_marks()
+    local gone = false
+    for id, e in pairs(wait) do
+        local a = find_spot(id)
+        if a then
+            if is_marked(a) == e.v then
+                e.t = e.t or now
+                if now - e.t >= MARK_HOLD_S then wait[id], gone = nil, true end
+            elseif (e.n or 0) >= MARK_TRIES then
+                wait[id], gone = nil, true
+                log.warn("looted: " .. id .. " doesn't keep the other player's storage mark - gave up")
+            else
+                set_mark(a, id, e.v)
+                e.t, e.n = now, (e.n or 0) + 1
+            end
+        end
+    end
+    if gone then save_marks() end
+end
+
 local function tell(id)
     if known[id] then return end
     known[id] = true
@@ -244,7 +435,20 @@ local function refill_on(id)
     end
     if not is_looted(a) then return end
     applying = true
-    local ok = pcall(function() a:Bind_Refill() end)
+    local ok = false
+    if role == "host" then
+        -- What is in it is the host's word, and the game rolls new loot at the next open only for an inventory that its
+        -- own refill has cleared (ProcessRefillContainer, which runs Bind_Refill too): with Bind_Refill alone it was
+        -- searchable and empty for every player (kit 2026-12-29). Only one that is empty: never an item somebody left.
+        pcall(function()
+            local comp = a.BP_JigMultiplayer
+            if util.valid(comp) and jig.surely_empty(comp) then
+                comp:ProcessRefillContainer()
+                ok = not is_looted(a)
+            end
+        end)
+    end
+    if not ok then ok = pcall(function() a:Bind_Refill() end) end
     applying = false
     if not ok then pcall(function() a.ContainerLooted = false end) end
     stats.refilled = stats.refilled + 1
@@ -252,11 +456,15 @@ local function refill_on(id)
 end
 
 local function apply(p)
-    local kind, id = p:match("^([SR]) (%S+)$")
+    local kind, id = p:match("^([SRMU]) (%S+)$")
     if not id then return end
     if kind == "R" then
         known[id] = nil
         refill_on(id)
+    elseif kind == "M" or kind == "U" then
+        if kind == "M" then known[id], refill_queued[id] = true, nil end   -- (storage: my refill of it is no news)
+        note(id, kind == "M")
+        if role == "host" then channel:send(p) end   -- (the last word, after any of mine it crossed)
     else
         known[id] = true
         if ix.replay[id] then ix.replay[id], ix.n_replay = nil, ix.n_replay - 1 end   -- (searched since: that stands)
@@ -267,8 +475,9 @@ local function apply(p)
 end
 
 function looted.relay_send(p)
-    local kind, id = p:match("^([SR]) (%S+)$")
+    local kind, id = p:match("^([SRMU]) (%S+)$")
     if not id then return end
+    if kind == "M" or kind == "U" then channel:send(p); return end
     if kind == "R" then known[id] = nil; channel:send(p); return end
     if known[id] then return end
     known[id] = true
@@ -296,8 +505,25 @@ function looted.tick(dt)
             util.ensure_hook(c .. ":OpenContainer", open_fn)
             util.ensure_hook(c .. ":Bind_Refill", refill_fn)
         end
+        util.ensure_hook(CLASSES[1] .. ":OnExecuteInteract", option_fn)
     end
     local on = shared()
+    wait_in = wait_in - dt
+    if wait_in <= 0 then wait_in = pick_wait() end
+    for k, a in pairs(marks) do
+        marks[k] = nil
+        if on and util.valid(a) then
+            local v = is_marked(a)
+            local ok, id = pcall(id_of, a)
+            if ok and id then
+                refill_queued[id] = nil
+                if wait[id] then wait[id] = nil; save_marks() end   -- (the player here has the last word)
+                channel:send((v and "M " or "U ") .. id)
+                stats.marks_sent = stats.marks_sent + 1
+                log.info("looted: " .. id .. (v and " marked for storage" or " no longer storage") .. " - telling the other game")
+            end
+        end
+    end
     for k, w in pairs(refills) do
         if not util.valid(w.a) then
             refills[k] = nil
@@ -346,9 +572,14 @@ function looted.tick(dt)
     -- (the channel is pumped either way: it also sends mine. What comes while I'm not in their world waits; it used to
     -- be dropped, and the host's searches while I loaded in stayed unsearched here for good)
     channel:pump(function(p)
-        if on or #inbox - inbox_i + 1 < KEEP_MAX then inbox[#inbox + 1] = p end
+        local mark = p:find("^[MU] ")
+        -- (the host's go to the waiting ones at once: the inbox is emptied when a guest's link starts over)
+        if mark and role == "host" then util.safe(apply, "looted.apply", p)
+        elseif on or mark or #inbox - inbox_i + 1 < KEEP_MAX then inbox[#inbox + 1] = p end
     end)
-    if on and not ix.ready and (inbox_i <= #inbox or n_later > 0) then ix_need() end
+    local waiting = n_later > 0
+    local marks_wait = on and wait_ok and wait_mine and next(wait) ~= nil
+    if on and not ix.ready and (inbox_i <= #inbox or waiting or marks_wait) then ix_need() end
     if on and ix.ready and ix.missed and not ix.pass and now - ix.walk_at >= ix.gap then
         ix.missed, ix.walk_at = false, now
         for _, s in ipairs(SHORT) do util.instances_rewalk(s) end
@@ -381,20 +612,33 @@ function looted.tick(dt)
             inbox, inbox_i = rest, 1
         end
     end
-    if n_later > 0 and usable then
+    if waiting and usable then
         retry_in = retry_in - dt
         if retry_in <= 0 then retry_in = RETRY_S; retry() end
+    end
+    if marks_wait and usable then
+        if kept and kept.due then kept.due, marks_in = nil, 0 end
+        marks_in = marks_in - dt
+        if marks_in <= 0 then marks_in = RETRY_S; util.safe(retry_marks, "looted.marks") end
     end
 end
 
 function looted.status()
-    return string.format("looted: sent %d, set %d%s", stats.sent, stats.set,
-        n_later > 0 and (", waiting " .. n_later) or "")
+    local w = 0
+    for _ in pairs(wait) do w = w + 1 end
+    return string.format("looted: sent %d, set %d%s, storage marks sent %d, set %d%s", stats.sent, stats.set,
+        n_later > 0 and (", waiting " .. n_later) or "", stats.marks_sent, stats.marked, w > 0 and (", waiting " .. w) or "")
 end
 
 -- a world load: the old world's containers are gone, and its ids name places in a world that isn't loaded any more
 function looted.forget()
     known, watch, refills, later, n_later = {}, {}, {}, {}, 0
+    -- (the host's waiting marks stay: a respawn loads the same world again; which one it is, the next tick looks up)
+    local mem = wait == wait_mem
+    marks, wait_mem = {}, {}
+    if mem then wait = wait_mem end
+    for _, e in pairs(wait) do e.t, e.n = nil, nil end
+    wait_in, marks_in = 0, 0
     refill_q, refill_head, refill_tail, refill_queued = {}, 1, 0, {}
     ix.by_id, ix.by_cls, ix.by_addr, ix.pass, ix.on, ix.ready, ix.at = {}, {}, {}, nil, false, false, -100
     ix.missed, ix.gap, ix.replay, ix.n_replay, ix.replay_go = false, WALK_S, {}, 0, false

@@ -47,6 +47,21 @@ end
 -- no game tick of mine for IDLE_S (the pause menu); false before the first tick
 function away.stalled() return last_tick ~= nil and os.clock() - last_tick > IDLE_S end
 
+-- The host in its menu goes on answering for the containers: with no tick at all a guest's takes, put-ins and questions
+-- waited until it came back (105 and 109 s in player reports 2026-12-26 and 2026-12-27), and past 512 waiting messages
+-- the oldest were lost. While no tick runs, phase1's menu loop runs these systems ({ name, tick } in order) from here;
+-- true while it did. Never beside a ticking game: the tick runs them itself.
+local util = require("mirror.util")
+local served_at = nil
+function away.serve(can, systems)
+    if not (can and away.stalled()) then served_at = nil; return false end
+    local t = os.clock()
+    local dt = served_at and math.min(t - served_at, 1.0) or 0.1
+    served_at = t
+    for _, s in ipairs(systems) do util.safe(s[2], s[1], dt) end
+    return true
+end
+
 function away.peer_menu() return peer_at ~= nil and os.clock() - peer_at < FRESH_S end
 
 -- the other game sits in its menu (its game still runs): no poses from it is no lost link

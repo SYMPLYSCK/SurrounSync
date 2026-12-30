@@ -11,7 +11,10 @@ local ONOFF = { { "off", "OFF" }, { "on", "ON" } }
 
 -- key, label, hint (one line under the option), values ({ value, button text }; on/off when left out), default
 mysettings.LIST = {
-    { key = "nametags", label = "NAME TAGS", hint = "Names over the other players' heads.", default = "on" },
+    -- also: a second setting switched by the row's second button (the page holds no more rows, journal_tab.lua)
+    { key = "nametags", label = "NAME TAGS", hint = "Names over players' heads. The arrow points to friends out of view.",
+      default = "on", also = "arrow" },
+    { key = "arrow", label = "ARROW", default = "on", no_row = true },   -- friendarrow.lua
     { key = "messages", label = "CO-OP MESSAGES", hint = "Pop-ups from the mod. IMPORTANT = warnings and joins only.",
       values = { { "all", "ALL" }, { "important", "IMPORTANT" }, { "off", "OFF" } }, default = "all" },
     { key = "chat", label = "CHAT POP-UPS", hint = "Chat lines show on screen (they're always in the CO-OP tab).", default = "on" },
@@ -114,11 +117,16 @@ function mysettings.rows()
     local out = {}
     out[#out + 1] = mod_row(mysettings.SYNCFX, mysettings.SYNCFX_ROW)
     out[#out + 1] = mod_row(mysettings.GORE, mysettings.GORE_ROW)
+    local function shown(o)
+        for _, x in ipairs(o.values) do if x[1] == mine[o.key] then return x[2] end end
+        return mine[o.key]
+    end
     for _, o in ipairs(mysettings.LIST) do
-        local text = mine[o.key]
-        for _, x in ipairs(o.values) do if x[1] == mine[o.key] then text = x[2] end end
-        out[#out + 1] = { key = o.key, label = o.label, hint = o.hints and o.hints[mine[o.key]] or o.hint, text = text,
-                          extra = o.extra }
+        if not o.no_row then
+            local b = o.also and by_key[o.also]
+            out[#out + 1] = { key = o.key, label = o.label, hint = o.hints and o.hints[mine[o.key]] or o.hint,
+                              text = shown(o), extra = b and (b.label .. " " .. shown(b)) or o.extra, extra_key = o.also }
+        end
     end
     return out
 end

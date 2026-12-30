@@ -376,8 +376,19 @@ def switching():
     L.execute('CLICK(NAMED("CoopTab")); CLICK(CGEAR()); CLICK(TAB("HOST RULES"))')
     check(L.eval('SHOWN(NAMED("Settings"))') is True and L.eval("TEXTS(NAMED('SettingTabs'))") == "HOST RULES|MY SETTINGS|BINDINGS|MODS",
           "CO-OP gear: the same settings page and tabs")
-    # MY SETTINGS -> CONTROLLER -> BINDINGS: the BINDINGS tab; X goes back to the CO-OP page
+    # MY SETTINGS -> NAME TAGS -> ARROW: a switch of its own on the same line, the name tags stay as they are
     L.execute('CLICK(TAB("MY SETTINGS"))')
+    check(L.eval('ROWBTN("NAME TAGS:", "ARROW ON")') is not None and L.eval('MS.on("arrow")') is True,
+          "NAME TAGS has a second button, ARROW ON")
+    L.execute('CLICK(ROWBTN("NAME TAGS:", "ARROW ON"))')
+    check(L.eval('MS.on("arrow")') is False and L.eval('MS.on("nametags")') is True
+          and L.eval('ROWBTN("NAME TAGS:", "ARROW OFF")') is not None, "a click: ARROW OFF, the name tags stay on")
+    check(L.eval('SHOWN(NAMED("Bindings"))') is False, "...and the page stays on MY SETTINGS")
+    L.execute('CLICK(ROWBTN("NAME TAGS:", "ON"))')
+    check(L.eval('MS.on("arrow")') is False and L.eval('MS.on("nametags")') is False, "NAME TAGS' own button leaves the arrow alone")
+    L.execute('CLICK(ROWBTN("NAME TAGS:", "ARROW OFF")); CLICK(ROWBTN("NAME TAGS:", "OFF"))')
+    check(L.eval('MS.on("arrow")') is True and L.eval('MS.on("nametags")') is True, "both back on")
+    # MY SETTINGS -> CONTROLLER -> BINDINGS: the BINDINGS tab; X goes back to the CO-OP page
     b = L.eval('ROWBTN("CONTROLLER:", "BINDINGS")')
     check(b is not None, "MY SETTINGS still has CONTROLLER ... BINDINGS")
     L.execute('CLICK(ROWBTN("CONTROLLER:", "BINDINGS"))')

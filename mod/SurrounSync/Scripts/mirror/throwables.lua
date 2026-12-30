@@ -1,4 +1,5 @@
--- Grenades and other thrown items, and launcher projectiles, seen on both screens.
+-- Grenades and other thrown items, and launcher projectiles, seen on both screens. Also what goes up in one game (barrels,
+-- mines, turrets, cameras: BLASTS) and the zombie boss's rock.
 
 local log = require("mirror.log")
 local util = require("mirror.util")
@@ -6,6 +7,8 @@ local game = require("mirror.game")
 local ghost = require("mirror.ghost")
 local events = require("mirror.events")
 local audio = require("mirror.audio")
+local peers = require("mirror.peers")
+local rolled = require("mirror.rolled")
 
 local throwables = {}
 
@@ -288,28 +291,46 @@ end
 -- a barrel shot here blew up here only and stood whole on the other screen. Its Event_Explode (decompiled: once,
 -- the fire, sound, zombie noise, scorch, blast damage, then gone) is told by place; the other game blows up its own
 -- barrel standing there, so its blast, damage and loss match. One that is gone already (a chain) is left alone.
-local BARREL_CLS = "BP_ExplosiveBarrelMaster_C"
-local BARREL = "/Game/Blueprints/Other/ExplosiveBarrel/BP_ExplosiveBarrelMaster." .. BARREL_CLS
+-- Land mines, the bandits' and settlements' turrets and the security cameras go the same way (decompiled 2026-12-29:
+-- a mine's Event_Explode; a turret or camera without health runs "Turret Destroyed Effect", its blast, and is gone
+-- 0.2 s later). Each was gone for the player who set it off only. Whoever joins later: rolled.lua.
+local TURRET_ENDS = "Turret Destroyed Effect"
+local function blast(name, path, fn) return { name = name, path = path, cls = path:match("%.([^%.]+)$"), fn = fn } end
+local BLASTS = {
+    B = blast("barrel", "/Game/Blueprints/Other/ExplosiveBarrel/BP_ExplosiveBarrelMaster.BP_ExplosiveBarrelMaster_C", "Event_Explode"),
+    M = blast("mine", "/Game/Blueprints/Other/Objects/BP_Landmine.BP_Landmine_C", "Event_Explode"),
+    T = blast("turret", "/Game/AI/BP_BanditTurret_AI.BP_BanditTurret_AI_C", TURRET_ENDS),
+    G = blast("settlement turret", "/Game/AI/BP_SurvivorTurret_AI.BP_SurvivorTurret_AI_C", TURRET_ENDS),
+    C = blast("camera", "/Game/AI/BP_SecurityCamera_AI.BP_SecurityCamera_AI_C", TURRET_ENDS),
+}
+-- (the camera has no BeginPlay of its own: re-walked, not hooked - as rolled.lua asks for them)
+for k, b in pairs(BLASTS) do b.hooks = k ~= "C" and b.path or nil end
 local BARREL_REACH, BARREL_WAIT = 150, 3.0
 local barrels = { blowing = false, due = {}, sent = 0, blown = 0 }
+-- addr -> when it was set off here by the other player's: a guest hears of one from the host and from the player who
+-- did it, and a turret still stands for 0.2 s after its blast (one table for all links)
+local went = peers.shared("blasts")
 -- (both players in the same world? Till init says: no. A blast or a throw in another world is not this one's)
 local same_world = function() return false end
-local function on_barrel(a)
+local function on_barrel(a, code)
     if barrels.blowing or not same_world() or not util.valid(a) then return end
-    local l = loc_of(a)
+    -- (told after its own function ran: a mine and a camera are gone by then, kit 2026-12-29 - no blast was ever sent)
+    local l = loc_of(a) or rolled.stood(a)
     if not l then return end
-    channel:send("B " .. fmt(l))
+    channel:send(code .. " " .. fmt(l))
     barrels.sent = barrels.sent + 1
-    log.info("throwables: a barrel blew up here - telling the other game")
+    log.info("throwables: a " .. BLASTS[code].name .. " blew up here - telling the other game")
 end
 local function blow_barrels()
     if #barrels.due == 0 then return end
-    local list, walked = util.instances(BARREL_CLS)
+    for a, t in pairs(went) do if os.clock() - t > BARREL_WAIT then went[a] = nil end end
     for i = #barrels.due, 1, -1 do
         local d = barrels.due[i]
+        local kind = BLASTS[d.code]
+        local list, walked = util.instances(kind.cls, kind.hooks)
         local best, best_d = nil, BARREL_REACH
         for _, b in ipairs(list or {}) do
-            local gone = not util.valid(b)
+            local gone = not util.valid(b) or went[util.addr(b) or 0] ~= nil
             if not gone then pcall(function() gone = b:IsActorBeingDestroyed() end) end
             local bl = not gone and loc_of(b)
             local dist = bl and util.dist(bl, d.loc)
@@ -317,11 +338,12 @@ local function blow_barrels()
         end
         if best then
             barrels.blowing = true
+            went[util.addr(best) or 0] = os.clock()
             -- (no instigator: the game's is a controller, and the other player has none here)
-            local ok, err = pcall(function() best:Event_Explode(nil) end)
+            local ok, err = pcall(function() if d.code == "B" then best:Event_Explode(nil) else best[kind.fn](best) end end)
             barrels.blowing = false
             barrels.blown = barrels.blown + 1
-            log.info("throwables: the other player's barrel blew up" .. (ok and "" or (" - FAILED: " .. tostring(err))))
+            log.info("throwables: the other player's " .. kind.name .. " blew up" .. (ok and "" or (" - FAILED: " .. tostring(err))))
             table.remove(barrels.due, i)
         elseif walked or now > d["until"] then
             table.remove(barrels.due, i)
@@ -329,9 +351,45 @@ local function blow_barrels()
     end
 end
 
+-- The zombie boss's rock (decompiled 2026-12-29): the boss spawns it at its own place and calls Launch(from, target). Only
+-- something to see: no collision, no damage (it flies on through the ground). Bosses think on the host only, so the
+-- others didn't see it. The host tells the throw, each guest's game makes the same one - and tells nobody: the flag is
+-- one for all links. With one per link, the copy for the next guest told the rock on, and that one's the next, without
+-- end (found by review: 3 players, never by a test with two).
+local ROCK = "/Game/AI/Zombies/Boss/BP_ZombieBossRock.BP_ZombieBossRock_C"
+local ROCK_REACH = 40000   -- cm from the player: farther off it isn't made
+local rock = peers.shared("boss_rock")
+local function vec_of(p)
+    local v
+    pcall(function() local q = p:get(); v = { X = q.X, Y = q.Y, Z = q.Z } end)
+    return v
+end
+local function on_rock(self, _, target)
+    if rock.making or not same_world() then return end
+    local from, to = loc_of(self:get()), vec_of(target)
+    if from and to then
+        channel:send("K " .. fmt(from) .. " " .. fmt(to))
+        log.info("throwables: a boss threw a rock - telling the other game")
+    end
+end
+local rock_told = function(self, from, target) util.safe(on_rock, "throwables.rock", self, from, target) end
+local function throw_rock(from, to)
+    local me = loc_of(game.player())
+    if not me or util.dist(me, from) > ROCK_REACH then return end
+    local cls = util.find(ROCK)   -- (never loaded from here, L-014; a boss's copy brings it along)
+    if not util.valid(cls) then return end
+    rock.making = true
+    local ok, err = pcall(function() game.world():SpawnActor(cls, from, util.rot(0, 0, 0)):Launch(from, to) end)
+    rock.making = false
+    log.info("throwables: the host's boss threw a rock" .. (ok and "" or (" - FAILED: " .. tostring(err))))
+end
+
 local hook_in = 0.0
 local begin_fn = function(self) util.safe(function() on_begin(self:get()) end, "throwables.begin") end
-local barrel_fn = function(self) util.safe(function() on_barrel(self:get()) end, "throwables.barrel") end
+for code, b in pairs(BLASTS) do
+    b.hook = b.path .. ":" .. b.fn
+    b.told = function(self) util.safe(function() on_barrel(self:get(), code) end, "throwables.barrel") end
+end
 
 function throwables.tick(dt)
     if not (cfg and cfg.mirror_throwables) then return end
@@ -340,16 +398,25 @@ function throwables.tick(dt)
     if hook_in <= 0 then
         hook_in = 1.0
         for cls in pairs(KINDS) do util.ensure_hook(class_path(cls) .. ":" .. (BEGIN[cls] or "ReceiveBeginPlay"), begin_fn) end
-        util.ensure_hook(BARREL .. ":Event_Explode", barrel_fn)
+        for _, b in pairs(BLASTS) do util.ensure_hook(b.hook, b.told) end
+        util.ensure_hook(ROCK .. ":Launch", rock_told)
     end
     local together = same_world()
     if together then util.safe(send_tick, "throwables.send", dt) end
     channel:pump(function(p)
         if not together then return end   -- (read and dropped: it happened in a world this game isn't in)
-        local x, y, z = p:match("^B (%S+) (%S+) (%S+)$")
+        local code, x, y, z = p:match("^([BMTGC]) (%S+) (%S+) (%S+)$")
         if x then
             local loc = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
-            if loc.X and loc.Y and loc.Z then barrels.due[#barrels.due + 1] = { loc = loc, ["until"] = now + BARREL_WAIT } end
+            if loc.X and loc.Y and loc.Z then
+                barrels.due[#barrels.due + 1] = { code = code, loc = loc, ["until"] = now + BARREL_WAIT }
+            end
+            return
+        end
+        local fx, fy, fz, tx, ty, tz = p:match("^K (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+)$")
+        if fx then
+            util.safe(throw_rock, "throwables.rock", { X = tonumber(fx), Y = tonumber(fy), Z = tonumber(fz) },
+                { X = tonumber(tx), Y = tonumber(ty), Z = tonumber(tz) })
             return
         end
         util.safe(apply, "throwables.apply", p)

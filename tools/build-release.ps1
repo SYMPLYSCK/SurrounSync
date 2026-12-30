@@ -30,7 +30,8 @@ function Copy-Committed([string]$RepoDir, [string]$Sub, [string]$Dest) {
     New-Item -ItemType Directory -Force $tmp | Out-Null
     git -C $RepoDir archive --format=tar -o (Join-Path $tmp 'a.tar') HEAD $Sub
     if ($LASTEXITCODE -ne 0) { throw "git archive of $Sub in $RepoDir failed" }
-    tar -xf (Join-Path $tmp 'a.tar') -C $tmp
+    # (Windows' own: started from Git Bash its tar came first in PATH and took "C:" for a computer's name)
+    & (Join-Path $env:WINDIR 'System32\tar.exe') -xf (Join-Path $tmp 'a.tar') -C $tmp
     if ($LASTEXITCODE -ne 0) { throw "unpacking $Sub from $RepoDir failed" }
     Copy-Item (Join-Path $tmp $Sub) $Dest -Recurse
     Remove-Item $tmp -Recurse -Force

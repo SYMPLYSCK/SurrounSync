@@ -730,6 +730,78 @@ static class TestReport
             "posted once only (" + err + ")");
     }
 
+    // Report 2026-12-27 (DBG-20261227-003): on a PC whose IPv6 leads nowhere .NET waited 21 s for each of the server's
+    // two IPv6 addresses. 192.0.2.1 (reserved for documentation) never answers; localhost is ::1 and then 127.0.0.1,
+    // where only the second has a server.
+    static void AddressesThatDontAnswerAreSkipped()
+    {
+        Console.WriteLine("AddressesThatDontAnswerAreSkipped");
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        int port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+        new System.Threading.Thread(() =>
+        {
+            for (;;)
+            {
+                try
+                {
+                    using (var c = l.AcceptTcpClient())
+                    using (var s = c.GetStream())
+                    {
+                        if (s.Read(new byte[4096], 0, 4096) <= 0) continue;   // (the check itself: connects and closes)
+                        var ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                        s.Write(ok, 0, ok.Length);
+                    }
+                }
+                catch (IOException) { continue; }
+                catch (Exception) { return; }   // (stopped)
+            }
+        }) { IsBackground = true }.Start();
+        var local = System.Net.IPAddress.Loopback;
+        var never = System.Net.IPAddress.Parse("192.0.2.1");
+        var w = Stopwatch.StartNew();
+        var dead = Reach.Dead(new[] { never, local }, port);
+        Check(dead.Count == 1 && dead.Contains("192.0.2.1") && w.ElapsedMilliseconds < 3000,
+            "the address that never answers is known after " + w.ElapsedMilliseconds + " ms, not 21 s (" + string.Join(" ", dead) + ")");
+        dead = Reach.Dead(new[] { local, local }, port);
+        Check(dead.Count == 0, "all answer: none is skipped");
+        w.Restart();
+        dead = Reach.Dead(new[] { never, System.Net.IPAddress.Parse("192.0.2.2") }, port);
+        Check(dead.Count == 0 && w.ElapsedMilliseconds < 8000, "none answers: none is skipped, the call says itself what is wrong (" + w.ElapsedMilliseconds + " ms)");
+        Check(Reach.Dead(new[] { never }, port).Count == 0, "a server with one address isn't checked");
+        var said = new List<string>();
+        Reach.Log = said.Add;
+        string url = "http://localhost:" + port + "/";
+        long first = Ask(url), second = Ask(url);
+        bool six = System.Net.Dns.GetHostAddresses("localhost").Length > 1;
+        Check(first >= 0 && second >= 0 && second < 1000, "a call reaches the address that answers, the next one at once (" + first + " ms, " + second + " ms)");
+        Check(!six || (said.Count == 1 && said[0].Contains("1 of the server's 2 addresses") && said[0].Contains("IPv6 only")),
+            "...and the log names it once (" + string.Join(" / ", said) + ")");
+        Reach.Forget(url);
+        Ask(url);
+        Check(!six || said.Count == 2, "after a call that got no answer the addresses are checked again (" + said.Count + ")");
+        said.Clear();
+        for (int i = 0; i < 3; i++) Reach.Create("http://no-such-host.invalid/");
+        Check(said.Count == 1 && said[0].Contains("couldn't check"), "offline: said once, not with every call (" + said.Count + ")");
+        Reach.Log = null;
+        l.Stop();
+    }
+
+    static long Ask(string url)
+    {
+        var w = Stopwatch.StartNew();
+        var req = Reach.Create(url);
+        req.KeepAlive = false;
+        req.Timeout = 15000;
+        try
+        {
+            using (var resp = req.GetResponse())
+            using (var r = new StreamReader(resp.GetResponseStream()))
+                return r.ReadToEnd() == "ok" ? w.ElapsedMilliseconds : -1;
+        }
+        catch (System.Net.WebException e) { Console.WriteLine("  (" + e.Message + ")"); return -1; }
+    }
+
     static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "--sleep") { System.Threading.Thread.Sleep(20000); return 0; }
@@ -746,7 +818,7 @@ static class TestReport
         GameWatch.HangDirOverride = noHangs;
         var tests = new Action[] { RepeatedErrorsAreGroupedAndExplained, VersionMismatchSaveSafetyAndConnection, PartnerLogsAreInTheReport, BridgeThatNeverCameUpIsNamed,LeftoverCoopSaveIsNotCritical, CrashesAreExplainedWithTheModStep,
                                    TheCrashedRunIsTheOneExplained, MissingLogsAndQuietRuns, SensitiveDataIsFiltered, ReportPackageAndDuplicates,
-                                   PerformanceIsBounded, FrozenGameGetsAHangNote, GameWatchCatchesAFreeze, StallWhileTheGameStarts, SlowDiskIsNamed, PeerFreezeLoadAndPeerName, PeerFreezeWithSeveralPlayers, OwnGameIsTheOneFromItsInstall, CrashCopyIsNotTheGame, FullReportIsStored };
+                                   PerformanceIsBounded, FrozenGameGetsAHangNote, GameWatchCatchesAFreeze, StallWhileTheGameStarts, SlowDiskIsNamed, PeerFreezeLoadAndPeerName, PeerFreezeWithSeveralPlayers, OwnGameIsTheOneFromItsInstall, CrashCopyIsNotTheGame, FullReportIsStored, AddressesThatDontAnswerAreSkipped };
         foreach (var t in tests)
         {
             try { t(); }

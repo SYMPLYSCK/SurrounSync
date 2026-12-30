@@ -1,6 +1,6 @@
 """4-player test of SurrounSyncBridge.exe without Steam or the game: one host bridge and three guest bridges
 talk over TCP on 127.0.0.1 (--test-net, guest ids 1002-1004) and we check slots, routing, the guest-to-guest
-relay, a guest leaving and coming back, and a fifth player being turned away.
+relay, and a guest leaving and coming back. (A full game, and one player too many: test-bridge-6p.)
 
     python tools/test-bridge-4p.py      (build the bridge first: tools/build-bridge.ps1)
 """
@@ -120,7 +120,7 @@ def main():
         return 2
     base = tempfile.mkdtemp(prefix="mirror_bridge_4p_")
     H = os.path.join(base, "host")
-    G = {i: os.path.join(base, "g%d" % i) for i in (1002, 1003, 1004, 1005)}
+    G = {i: os.path.join(base, "g%d" % i) for i in (1002, 1003, 1004)}
     for d in [H] + list(G.values()):
         os.makedirs(d)
     procs = {}
@@ -179,16 +179,6 @@ def main():
         check(tb.wait_for(lambda: "1.0 2.0 3.0" in read_pose(G[1004], "from2"), 10), "guest 2's pose reaches guest 3 through the host")
         pose(G[1002], "guest", 9, "5.0 6.0 7.0")
         check(tb.wait_for(lambda: "5.0 6.0 7.0" in read_pose(H, "guest"), 10), "guest 1's pose still reaches the host directly")
-
-        # a fifth player: the game is full
-        procs[1005] = start("guest", G[1005], 1005)
-        def lobby():
-            try:
-                with open(os.path.join(G[1005], "mirror_lobby.txt"), encoding="utf-8") as f: return f.read()
-            except OSError:   # missing yet, or denied while the bridge replaces it
-                return ""
-        check(tb.wait_for(lambda: "joinerror full" in lobby(), 15), "a fifth player is told the game is full")
-        procs[1005].kill(); procs[1005].wait(); del procs[1005]
 
         # guest 3 crashes: the others carry on, guest 3 drops out of their lists
         procs[1004].kill(); procs[1004].wait(); del procs[1004]

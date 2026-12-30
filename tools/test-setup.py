@@ -24,7 +24,7 @@ def code(path):
 
 
 bad = []
-for rel in ["installer/Setup.cs", "bridge/Common.cs", "bridge/Diagnose.cs", "bridge/Realms.cs", "bridge/SurrounSyncBridge.cs"]:
+for rel in ["installer/Setup.cs", "bridge/Common.cs", "bridge/Diagnose.cs", "bridge/Realms.cs", "bridge/MemLink.cs", "bridge/SurrounSyncBridge.cs"]:
     c = code(os.path.join(REPO, rel)).lower()
     bad += ["%s: %s" % (rel, b) for b in BANNED if b.lower() in c]
 print(("FAIL " if bad else "ok   ") + "nothing antivirus takes for malware in the setup or the connector"

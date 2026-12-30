@@ -24,7 +24,7 @@ Set-Content $Info -Encoding ascii -Value @(
 & $Csc /nologo /optimize+ /platform:x64 /target:exe "/out:$(Join-Path $Out 'SurrounSyncBridge.exe')" `
     /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.VisualBasic.dll /r:System.Web.Extensions.dll `
     (Join-Path $Repo 'bridge\SurrounSyncBridge.cs') (Join-Path $Repo 'bridge\Common.cs') (Join-Path $Repo 'bridge\Diagnose.cs') `
-    (Join-Path $Repo 'bridge\Realms.cs') $ReportTarget $Info
+    (Join-Path $Repo 'bridge\Realms.cs') (Join-Path $Repo 'bridge\MemLink.cs') $ReportTarget $Info
 if ($LASTEXITCODE -ne 0) { throw "csc failed" }
 Copy-Item (Join-Path $Game 'Engine\Binaries\ThirdParty\Steamworks\Steamv157\Win64\steam_api64.dll') $Out -Force
 Set-Content (Join-Path $Out 'steam_appid.txt') '1645820' -Encoding ascii -NoNewline

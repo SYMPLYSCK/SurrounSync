@@ -1,6 +1,7 @@
 -- Push-to-talk voice chat settings (the audio itself goes through the bridge).
 
 local link = require("mirror.link")
+local mem = require("mirror.link_mem")
 local util = require("mirror.util")
 local game = require("mirror.game")
 local ghost = require("mirror.ghost")
@@ -81,6 +82,7 @@ local function write_file()
     local text = string.format("on %d key %d volume %d dist %.1f walkie %d talk %d", st.on and 1 or 0, KEY_VK, VOLUMES[st.vol_i],
         distance_m(), voice.walkie() and 1 or 0, talk_held and talk_n or 0) .. table.concat(more)
     if text == written then return end
+    if mem.put("mirror_voice.txt", text) then written = text; return end
     -- whole file or none: the bridge read "dist 1" out of a half-written "dist 12.3" (a volume blip)
     local path = link.dir() .. "\\mirror_voice.txt"
     local f = io.open(path .. ".tmp", "wb")
@@ -133,9 +135,7 @@ function voice.talking(dt)
     state_in = state_in - (dt or 0)
     if state_in <= 0 then
         state_in = 0.2
-        local f = io.open(link.dir() .. "\\mirror_voice_state.txt", "rb")
-        local s = f and f:read("*a") or ""
-        if f then f:close() end
+        local s = mem.read("mirror_voice_state.txt", link.dir()) or ""
         -- "me 0|1 peer 0|1 <tag> 0|1 ...": the peer flag is the main link's, the others by their file tag
         local t = (link.tags and link.tags())
         state_me = s:find("me 1", 1, true) ~= nil

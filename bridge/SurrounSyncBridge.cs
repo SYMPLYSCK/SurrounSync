@@ -297,7 +297,7 @@ class SteamNet : INet
         lobbyData = data;
         if (lobby != 0) { ApplyLobbyData(); return; }
         if (createCall != 0) return;
-        createCall = Steam.SteamAPI_ISteamMatchmaking_CreateLobby(MM(), listed ? 2 : 0, 4);
+        createCall = Steam.SteamAPI_ISteamMatchmaking_CreateLobby(MM(), listed ? 2 : 0, 1 + Bridge.MAX_GUESTS);
         publicState = "creating";
     }
     public string Debug() { return "createCall=" + createCall + " lobby=" + lobby + " mm=" + mm; }
@@ -438,7 +438,7 @@ class SteamNet : INet
 }
 
 // Loopback stand-in for Steam: the host listens on 127.0.0.1:<port>, every guest bridge connects to it.
-// Ids: host 1001, guests 1002 (default) or SURROUNSYNC_TEST_ID / --test-id, so up to three guests can run on one PC.
+// Ids: host 1001, guests 1002 (default) or SURROUNSYNC_TEST_ID / --test-id, so several guests can run on one PC.
 // Each connection starts with an id frame (channel 9), so the host knows who sent what.
 class TestNet : INet
 {
@@ -795,6 +795,8 @@ class TestNet : INet
     public string NameOf(ulong id)
     {
         if (Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_STRANGERS") == "1") return "[unknown]";
+        // (SURROUNSYNC_TEST_LONG_NAMES=1: the longest Steam names there are, 32 characters of 4 bytes)
+        if (Environment.GetEnvironmentVariable("SURROUNSYNC_TEST_LONG_NAMES") == "1") return new StringBuilder().Insert(0, "\U0001F9DF", 32).ToString();
         return id == 1001UL ? "Test-host" : id == 1002UL ? "Test-guest" : "Test-guest" + (id - 1000);
     }
     public string Route(ulong id) { return "route test queued 0 B"; }
@@ -1081,9 +1083,16 @@ class Bridge
     INet net;
     string epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
     readonly DateTime startedUtc = DateTime.UtcNow.AddSeconds(-30);
+    // the game's files without files (MemLink.cs); memOn: the game answers in there, so the ones that change many times
+    // a second are neither written to nor read from the disk
+    MemLink mem;
+    Mutex memOwner;
+    volatile bool memOn;
     int msgId = 0;
     readonly List<PeerLink> links = new List<PeerLink>();
-    int maxGuests = 3, mySlot = -1, rosterGen = 0;
+    // the most guests a host takes (6 players): slots 1..MAX_GUESTS, files to<slot> / from<slot> (version.lua MAX_PLAYERS)
+    public const int MAX_GUESTS = 5;
+    int maxGuests = MAX_GUESTS, mySlot = -1, rosterGen = 0;
     readonly Dictionary<ulong, int> slotOf = new Dictionary<ulong, int>();   // host: the slot each guest had, kept for a rejoin
     bool rosterDirty = true; long rosterAt = 0; string rosterFile = null;
     PeerLink HostLink() { foreach (var l in links) if (!l.mate && l.slot == 0) return l; return null; }
@@ -1385,12 +1394,14 @@ class Bridge
                 return 0;
             }
             ClearPeerFiles();
+            OpenMem();
             if (auto)
             {
                 StartUpdateCheck();
                 realms = new Realms(dir, Realms.ResolveUrl(realmsUrl), ModDir(), SurrounSyncShared.Game.EngineOf(Win64Dir()), Log);
                 realms.PingLocation = net.PingLocation;
                 realms.PingTo = net.PingTo;
+                if (mem != null) { realms.Publish = (p, text) => mem.Publish(Path.GetFileName(p), text); realms.Write(); }
             }
             StartWriter();
             StartWatchdog();
@@ -1410,6 +1421,7 @@ class Bridge
                 try { File.Delete(StatusFile(role)); } catch { }
                 try { File.Delete(RosterFile()); } catch { }
                 if (auto) { try { File.Delete(LobbyFile()); } catch { } }
+                if (mem != null) mem.Close();
                 voice.Shutdown();
                 net.Shutdown();
                 Log("bridge stopped");
@@ -1435,9 +1447,10 @@ class Bridge
     void ClearPeerFiles(bool onlyOurs = false)
     {
         var tails = new List<string> { "_" + other + ".txt" };
-        for (int s = 1; s <= 3; s++) tails.Add("_from" + s + ".txt");
+        for (int s = 1; s <= MAX_GUESTS; s++) tails.Add("_from" + s + ".txt");
         Func<string, bool> mine = n => n.StartsWith("mirror_") && (n.StartsWith("mirror_peer_") && n.EndsWith(".name") || tails.Exists(t => n.EndsWith(t)));
         DropQueuedWrites(mine);
+        if (mem != null) mem.Remove(mine);      // (only what this bridge gave the game: the game's own are kept apart)
         try
         {
             foreach (var f in Directory.GetFiles(dir, "mirror_*"))
@@ -1452,6 +1465,11 @@ class Bridge
         string tail = "_" + l.inTag + ".txt", nf = Path.GetFileName(NameFile(l));
         Func<string, bool> mine = n => n == nf || (n.StartsWith("mirror_") && n.EndsWith(tail));
         DropQueuedWrites(mine);
+        if (mem != null)
+        {
+            string cf = l.primary ? null : Path.GetFileName(ClockFile(l)), sf = l.primary ? null : Path.GetFileName(StatusFile(l.outTag));
+            mem.Remove(n => mine(n) || n == cf || n == sf);
+        }
         try { foreach (var f in Directory.GetFiles(dir, "mirror_*" + tail)) if (!onlyOurs || WroteIt(f)) try { File.Delete(f); } catch { } } catch { }
         try { File.Delete(NameFile(l)); } catch { }
         if (!l.primary) { try { File.Delete(ClockFile(l)); } catch { } try { File.Delete(StatusFile(l.outTag)); } catch { } }
@@ -1483,7 +1501,9 @@ class Bridge
             long t = Now();
             Step("steam callbacks");
             net.Pump(OnSessionRequest, Log);
-            if (auto && t - lastCmd > 250)
+            Step("memory link"); PumpMem();
+            // (the game's commands come through memory then; the file stays an entrance for tools and an older mod)
+            if (auto && t - lastCmd > (memOn ? 2000 : 250))
             {
                 Step("command file"); lastCmd = t; ReadCommand(); ExpireRequests(t);
                 if (browsing && net.Servers != null) { browsing = false; Log("found " + net.Servers.Count + " public game(s)"); WriteLobby(); }
@@ -1551,6 +1571,8 @@ class Bridge
             if (t - lastStatus > 2000) { Step("status file"); lastStatus = t; WriteStatus(); }
             Step("game check");
             if (GameGone(ref lastGameCheck, ref gameMissing)) { Log("game closed - exiting"); if (realms != null) realms.ReleaseHeld(); return; }
+            // (again: what just arrived is with the game before the sleep, not after it)
+            if (memOn) { Step("memory link"); PumpMem(); }
             Step("sleep"); Thread.Sleep(4);
         }
     }
@@ -1720,7 +1742,11 @@ class Bridge
         string c = ReadShared(CmdFile());
         if (c == null) return;
         try { File.Delete(CmdFile()); } catch { }
-        c = c.Trim();
+        RunCommand(c.Trim());
+    }
+
+    void RunCommand(string c)
+    {
         if (c == "password" || c.StartsWith("password "))
         {
             string pw = c.Length > 9 ? c.Substring(9) : "";
@@ -1814,7 +1840,7 @@ class Bridge
         }
         else if (c.StartsWith("slots "))
         {
-            int n; if (int.TryParse(c.Substring(6).Trim(), out n)) maxGuests = Math.Max(1, Math.Min(3, n));
+            int n; if (int.TryParse(c.Substring(6).Trim(), out n)) maxGuests = Math.Max(1, Math.Min(MAX_GUESTS, n));
             Log("up to " + maxGuests + " guest(s)");
             UpdatePublic(); WriteLobby();
         }
@@ -2182,7 +2208,11 @@ class Bridge
 
     void ReadVoiceSettings()
     {
-        string s = ReadShared(Path.Combine(dir, "mirror_voice.txt"));
+        // (as in PumpPose: once the game was in memory the file counts only when it was written since - the one an older
+        // run left there came back with its volume and on/off while a game that loads for 15 s says nothing)
+        string p0 = Path.Combine(dir, "mirror_voice.txt"), s = null;
+        if (!memOn && (mem == null || mem.Times == 0 || File.GetLastWriteTimeUtc(p0) >= FilesSince())) s = ReadShared(p0);
+        if (s == null && mem != null && mem.Connected) s = mem.Get("mirror_voice.txt");
         if (s == null) return;
         var f = s.Trim().Split(' ');
         for (int i = 0; i + 1 < f.Length; i += 2)
@@ -2302,7 +2332,7 @@ class Bridge
             if (f.Length == 2 && f[0] == "F" && ulong.TryParse(f[1], out id)) { dead.Add(id); continue; }
             if (f.Length < 3 || !int.TryParse(f[0], out slot) || !ulong.TryParse(f[1], out id) || !int.TryParse(f[2], out gen)) continue;
             if (id == me) { if (mySlot != slot) { mySlot = slot; Log("I'm guest " + slot + " in " + from.name + "'s game"); WriteLobby(); } continue; }
-            if (slot <= 0 || slot > 3) continue;
+            if (slot <= 0 || slot > MAX_GUESTS) continue;
             seen.Add(id);
             var m = Mate(id);
             if (m != null && m.slot != slot) { DropLink(m, "moved to another slot"); m = null; }
@@ -2576,6 +2606,7 @@ class Bridge
         string tmp = path + ".tmp";
         try
         {
+            if (content == null) { File.Delete(path); return true; }    // (see MemOnOff)
             File.WriteAllText(tmp, content, new UTF8Encoding(false));
             if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
             return true;
@@ -2584,7 +2615,69 @@ class Bridge
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    void OpenMem()
+    {
+        if (Environment.GetEnvironmentVariable("SURROUNSYNC_NO_MEM") == "1") { Log("memory link: switched off - using files"); return; }
+        // (one per folder: a bridge of another role on the same folder, a test set-up, keeps to files)
+        bool mineNow;
+        memOwner = new Mutex(true, "SurrounSyncMem_" + (dir.GetHashCode() & 0x7fffffff), out mineNow);
+        if (!mineNow) { memOwner.Dispose(); memOwner = null; Log("memory link: another bridge has it - using files"); return; }
+        var m = new MemLink(Log);
+        if (m.Open(dir)) mem = m;
+    }
+
+    void PumpMem()
+    {
+        if (mem == null) return;
+        // (just connected: a command it left as a file is older than anything it says in there)
+        if (mem.Pump(Now())) { ReadCommand(); mem.Pump(Now()); }
+        bool on = mem.Active(Now());
+        if (on != memOn) MemOnOff(on);
+        for (string c = mem.NextCommand(); c != null; c = mem.NextCommand()) RunCommand(c.Trim());
+    }
+
+    // The game answers in memory from now on: the files it no longer reads go, so that a game that has to go back to
+    // files never finds old ones. Or it doesn't any more: everything it would read becomes files again.
+    void MemOnOff(bool on)
+    {
+        memOn = on;
+        if (on)
+        {
+            Log("memory link: the game is reached through memory, no files (" + mem.Times + ")");
+            DropQueuedWrites(Hot);
+            lock (writeLock)
+                foreach (var p in new List<string>(wroteAt.Keys))
+                    if (Hot(Path.GetFileName(p))) { wroteAt.Remove(p); if (!pendingWrites.ContainsKey(p)) writeOrder.Add(p); pendingWrites[p] = null; }
+            writeSignal.Set();
+            return;
+        }
+        Log("memory link: nothing from the game in there for a while (loading, closed?) - writing files too");
+        foreach (var kv in mem.Published()) if (Hot(kv.Key)) ToDisk(Path.Combine(dir, kv.Key), kv.Value);
+        foreach (var l in links) WriteIndex(l);
+    }
+
+    // the other players' poses and blobs, their index, and who is talking: what changes many times a second
+    bool Hot(string n)
+    {
+        if (n == "mirror_voice_state.txt") return true;
+        if (!n.StartsWith("mirror_") || n.StartsWith("mirror_bridge_") || n.StartsWith("mirror_peer")) return false;
+        if (n.EndsWith("_" + other + ".txt")) return true;
+        for (int s = 1; s <= MAX_GUESTS; s++) if (n.EndsWith("_from" + s + ".txt")) return true;
+        return false;
+    }
+
+    // a file older than the game's last word in memory says nothing new
+    DateTime FilesSince() { return mem != null && mem.BeatUtc > startedUtc ? mem.BeatUtc : startedUtc; }
+
     void WriteAtomic(string path, string content)
+    {
+        string n = Path.GetFileName(path);
+        // (not the ones only this program reads)
+        if (mem != null && n != "mirror_allow.txt" && !n.StartsWith("mirror_peerlog_") && !n.StartsWith("mirror_index_")) mem.Publish(n, content);
+        if (!(memOn && Hot(n))) ToDisk(path, content);
+    }
+
+    void ToDisk(string path, string content)
     {
         lock (writeLock)
         {
@@ -2656,7 +2749,9 @@ class Bridge
 
     void PumpPose(PeerLink l)
     {
-        string s = ReadShared(Path.Combine(dir, "mirror_link_" + l.outTag + ".txt"));
+        string n = "mirror_link_" + l.outTag + ".txt", p = Path.Combine(dir, n), s = null;
+        if (!memOn && (mem == null || mem.Times == 0 || File.GetLastWriteTimeUtc(p) >= FilesSince())) s = ReadShared(p);
+        if (s == null && mem != null && mem.Connected) s = mem.Get(n);
         if (s == null) return;
         s = s.TrimEnd('\r', '\n');
         if (!s.EndsWith(" END") || s == l.lastPose) return;
@@ -2665,10 +2760,13 @@ class Bridge
     }
 
     // one folder listing for every link: mirror_<name>_<outTag>.txt goes to the link with that tag
+    // (or, when the game is reached through memory, what it put in there under those names)
     void PumpBlobs()
     {
-        string[] files;
-        try { files = Directory.GetFiles(dir, "mirror_*.txt"); } catch { return; }
+        bool inMem = mem != null && mem.Connected;
+        string[] files = new string[0];
+        if (!memOn) try { files = Directory.GetFiles(dir, "mirror_*.txt"); } catch { if (!inMem) return; }
+        DateTime since = FilesSince();
         var byTag = new Dictionary<string, PeerLink>();
         foreach (var l in links)
         {
@@ -2685,16 +2783,12 @@ class Bridge
         if (byTag.Count == 0) return;
         foreach (var path in files)
         {
-            string file = Path.GetFileName(path);
-            if (file.StartsWith("mirror_link_") || file.StartsWith("mirror_index_") || file.StartsWith("mirror_bridge_")) continue;
-            int us = file.LastIndexOf('_');
-            if (us <= "mirror".Length) continue;
-            string tag = file.Substring(us + 1, file.Length - us - 1 - ".txt".Length);
-            PeerLink l;
-            if (!byTag.TryGetValue(tag, out l)) continue;
+            string file = Path.GetFileName(path), name;
+            PeerLink l = BlobLink(byTag, file, out name);
+            if (l == null) continue;
             DateTime w;
             try { w = File.GetLastWriteTimeUtc(path); } catch { continue; }
-            if (w < startedUtc) continue;
+            if (w < since) continue;
             DateTime prev;
             if (l.seenWrite.TryGetValue(file, out prev) && prev == w && l.sent.ContainsKey(file)) continue;
             step = "blob send (read " + file + ")";     // finer label, same timer
@@ -2702,12 +2796,37 @@ class Bridge
             if (s != null) s = s.Replace("\r\n", "\n");
             if (s == null || !s.EndsWith("\nEND\n")) continue;
             l.seenWrite[file] = w;
-            string last;
-            if (l.sent.TryGetValue(file, out last) && last == s) continue;
-            string name = file.Substring("mirror_".Length, us - "mirror_".Length);
-            step = "blob send (send " + name + ", " + s.Length + " chars)";
-            if (SendBlob(l, name, s)) l.sent[file] = s;
+            if (inMem) mem.Adopt(file, s); else SendIfNew(l, file, name, s);
         }
+        if (!inMem) return;
+        foreach (var kv in mem.FromGame)
+        {
+            string name;
+            PeerLink l = BlobLink(byTag, kv.Key, out name);
+            if (l != null && kv.Value.EndsWith("\nEND\n")) SendIfNew(l, kv.Key, name, kv.Value);
+        }
+    }
+
+    // whose blob file this is, and the blob's name; null: not a blob, or for nobody connected
+    static PeerLink BlobLink(Dictionary<string, PeerLink> byTag, string file, out string name)
+    {
+        name = null;
+        if (!file.StartsWith("mirror_") || !file.EndsWith(".txt")) return null;
+        if (file.StartsWith("mirror_link_") || file.StartsWith("mirror_index_") || file.StartsWith("mirror_bridge_")) return null;
+        int us = file.LastIndexOf('_');
+        if (us <= "mirror".Length) return null;
+        PeerLink l;
+        if (!byTag.TryGetValue(file.Substring(us + 1, file.Length - us - 1 - ".txt".Length), out l)) return null;
+        name = file.Substring("mirror_".Length, us - "mirror_".Length);
+        return l;
+    }
+
+    void SendIfNew(PeerLink l, string file, string name, string s)
+    {
+        string last;
+        if (l.sent.TryGetValue(file, out last) && last == s) return;
+        step = "blob send (send " + name + ", " + s.Length + " chars)";
+        if (SendBlob(l, name, s)) l.sent[file] = s;
     }
 
     // Blobs over COMPRESS_FROM go deflated ('Z'). Blobs that are replaced many times a second (zombie snapshots,
@@ -3017,13 +3136,24 @@ class Bridge
         WriteLobby();
     }
 
+    // How many players' packets one connection carries: the host's brings a guest every other guest's too ('X'), and a
+    // guest's brings the host what it sends each of them. PKT_RATE is one player's: with six players the relayed ones
+    // alone could pass it, and dropped packets end in a kick. (A mate's own packets are counted on its own link again.)
+    int Streams(PeerLink l)
+    {
+        if (l.mate) return 1;
+        int others = 0;
+        foreach (var x in links) if (x != l && x.slot > 0) others++;
+        return 1 + others;
+    }
+
     // rate and size limits per player; o = where the packet starts (after a relay header)
     bool WithinLimits(PeerLink l, byte[] data, int o)
     {
         long t = Now();
         if (l.pktTokens < 0) { l.pktTokens = PKT_BURST; l.byteTokens = BYTE_BURST; l.tokensAt = t; }
         double dt = (t - l.tokensAt) / 1000.0; l.tokensAt = t;
-        l.pktTokens = Math.Min(PKT_BURST, l.pktTokens + dt * PKT_RATE);
+        l.pktTokens = Math.Min(PKT_BURST, l.pktTokens + dt * PKT_RATE * Streams(l));
         l.byteTokens = Math.Min(BYTE_BURST, l.byteTokens + dt * BYTE_RATE);
         int len = data.Length - o;
         // a full 'J' piece after the first counts with its message - one packet, as when it came whole (a 256 KB part
@@ -3047,7 +3177,8 @@ class Bridge
         return type == 'P' ? MAX_POSE : type == 'H' ? MAX_HELLO : (type == 'B' || type == 'K' || type == 'Z' || type == 'D') ? MAX_PART
              : (type == 'C' || type == 'A' || type == 'R' || type == 'T' || type == 'N' || type == 'Q') ? 256 : type == 'V' ? 8192
              : (type == 'F' || type == 'G') ? FRAG + 16 : type == 'Y' ? 1200 : type == 'J' ? PIECE + 16
-             : type == 'W' ? 1024 : type == 'X' ? MAX_PART + 9 : -1;
+             // (the roster: six of the longest names come to about 1000 bytes - room to spare, not a tight fit)
+             : type == 'W' ? 4096 : type == 'X' ? MAX_PART + 9 : -1;
     }
 
     // one 'J' piece; the whole packet once its last piece is in (reliable: they come in order, one packet at a time)
@@ -3224,7 +3355,9 @@ class Bridge
         try
         {
             string tail = "_" + l.inTag + ".txt";
-            DropQueuedWrites(n => n.StartsWith("mirror_") && n.EndsWith(tail) && !n.StartsWith("mirror_link_"));
+            Func<string, bool> old = n => n.StartsWith("mirror_") && n.EndsWith(tail) && !n.StartsWith("mirror_link_");
+            DropQueuedWrites(old);
+            if (mem != null) mem.Remove(old);
             foreach (var f in Directory.GetFiles(dir, "mirror_*" + tail))
                 if (!Path.GetFileName(f).StartsWith("mirror_link_")) try { File.Delete(f); } catch { }
         }
@@ -3267,6 +3400,11 @@ class Bridge
         long g;
         l.blobGen.TryGetValue(name, out g);
         l.blobGen[name] = g + 1;
+        if (!memOn) WriteIndex(l);
+    }
+
+    void WriteIndex(PeerLink l)
+    {
         var sb = new StringBuilder("v1 ").Append(l.indexRun).Append('\n');
         foreach (var kv in l.blobGen) sb.Append(kv.Key).Append(' ').Append(kv.Value).Append('\n');
         sb.Append("END\n");

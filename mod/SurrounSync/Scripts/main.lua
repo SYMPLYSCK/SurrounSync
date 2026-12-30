@@ -64,6 +64,8 @@ util.safe(function() require("mirror.gamepad").init(cfg) end, "gamepad.init")
 util.safe(function() require("mirror.notify").init() end, "notify.init")
 -- the round minimap at the top right (F4, with a GPS worn)
 util.safe(function() require("mirror.minimap").init() end, "minimap.init")
+-- a small arrow on the screen's edge towards each friend out of view (after the minimap: it uses its player list)
+util.safe(function() require("mirror.friendarrow").init() end, "friendarrow.init")
 -- car/buildable radios: the game's Radio folder made, a SONGS FOLDER button on the radio screen opens it
 util.safe(function() require("mirror.radio").init() end, "radio.init")
 -- event site classes kept loaded from every map load on (a guest needs the host's, prefabs.lua)

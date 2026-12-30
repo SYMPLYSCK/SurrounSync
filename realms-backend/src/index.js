@@ -28,7 +28,26 @@ const LIMITS = {                      // per IP: [requests, window seconds]
     join: [20, 3600],                 // joining a public Realm (a wrong password counts too)
     publish: [20, 3600],              // putting a Realm on the server list, changing its password, taking it off
     report: [6, 24 * 3600],           // bug reports stored for the mod's makers
+    recover: [6, 3600],               // starting a Steam sign-in for a lost key
+    recover_finish: [30, 3600],       // handing Steam's answer in (each may ask Steam)
 };
+// A lost key: the member proves the Steam account through Steam's OpenID 2.0 sign-in (startRecovery, finishRecovery)
+// a started sign-in is good this long: hardly longer than the connector waits for it (5 min), so an answer that reaches
+// whatever program gets its port next is worth nothing
+const RECOVER_SECONDS = 330;
+let recoverSeconds = RECOVER_SECONDS; // RECOVER_SECONDS env var overrides it (tests only)
+const STEAM_OPENID = "https://steamcommunity.com/openid/login";
+const STEAM_TIMEOUT_MS = 10000;
+const NONCE_SECONDS = 600;            // Steam's answer is good this long
+const MAX_RECOVER_JSON = 16 * 1024;
+const MAX_HAVE = 100;
+// keys re-issued per sign-in (a Worker has a cap on queries per request); the next sign-in goes on with the rest,
+// the ones it got being in `have` by then
+const MAX_RECOVER = 30;
+const MAX_RECOVER_ROWS = 200;         // memberships looked at per sign-in, the oldest Realms first
+const OPENID_FIELDS = new Set(["ns", "mode", "op_endpoint", "claimed_id", "identity", "return_to", "response_nonce",
+    "assoc_handle", "signed", "sig", "invalidate_handle"].map((f) => "openid." + f));
+const OPENID_SIGNED = ["signed", "op_endpoint", "claimed_id", "identity", "return_to", "response_nonce", "assoc_handle"];
 // Full bug reports (crash and hang dumps the Discord post can't carry): kept REPORT_DAYS, at most REPORT_MB_PER_DAY
 // stored a day from everyone together, so junk uploads can't run the bucket up
 const MAX_REPORT = 90 * 1024 * 1024;  // (a Workers request body takes 100 MB)
@@ -247,7 +266,12 @@ async function member(env, request, rid) {
     if (!m) fail(401, "no_key", "missing or malformed member key");
     const row = await env.DB.prepare("SELECT * FROM members WHERE realm_id = ? AND member_id = ?").bind(rid, m[1]).first();
     // same answer for "no such member" and "wrong key"
-    if (!row || !sameHash(row.key_hash, await sha256hex(m[2]))) fail(403, "not_member", "not a member of this Realm");
+    const h = await sha256hex(m[2]);
+    let ok = row && sameHash(row.key_hash, h);
+    if (row && !ok && row.legacy === 1)   // (got back with Steam: that account's own key, beside the first one)
+        ok = await env.DB.prepare("SELECT 1 AS ok FROM recovered_keys WHERE realm_id = ? AND member_id = ? AND key_hash = ?")
+            .bind(rid, m[1], h).first();
+    if (!ok) fail(403, "not_member", "not a member of this Realm");
     return row;
 }
 
@@ -269,7 +293,7 @@ async function newMember(env, rid, steam, name, role, via = null) {
     for (let i = 0; i < 3; i++) {
         const mid = randomB32(8), key = randomKey(32), t = now();
         const r = await env.DB.prepare(
-            "INSERT OR IGNORE INTO members (realm_id, member_id, key_hash, steam_id, name, role, created_at, via, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            "INSERT OR IGNORE INTO members (realm_id, member_id, key_hash, steam_id, name, role, created_at, via, last_seen, legacy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
             .bind(rid, mid, await sha256hex(key), steam, name, role, t, via, null).run();
         if (r.meta.changes === 1) return { member_id: mid, key };
     }
@@ -495,8 +519,14 @@ async function claim(env, request, r, me) {
          WHERE id = ? AND (lease_token IS NULL OR lease_expires <= ? OR lease_member = ?)`)
         .bind(me.member_id, steam, name, token, t + leaseSeconds, t, r.id, t, me.member_id).run();
     if (res.meta.changes !== 1) return hostAnswer(await realm(env, r.id));
-    await env.DB.prepare("UPDATE members SET last_seen = ?, steam_id = ?, name = ? WHERE realm_id = ? AND member_id = ?")
-        .bind(t, steam, name, r.id, me.member_id).run();
+    // (not steam_id: it stays the account that made the Realm or took the invite, because VERIFY WITH STEAM gives the
+    // membership to it - anyone who once hosted with a borrowed key would have become the one who can get it back.
+    // A membership from before that (`legacy`) may already hold such a friend's account: it goes on following whoever
+    // hosts, so the owner's next game puts it right, and for good once the owner changed the key: see rotateKey)
+    await env.DB.prepare(`UPDATE members SET last_seen = ?1, name = ?2, steam_id = CASE WHEN legacy > 0 THEN ?3 ELSE steam_id END,
+                                 legacy = CASE WHEN legacy = 2 THEN 0 ELSE legacy END
+                          WHERE realm_id = ?4 AND member_id = ?5`)
+        .bind(t, name, steam, r.id, me.member_id).run();
     return json({ won: true, lease_token: token, expires_in: leaseSeconds, head_gen: r.head_gen, head_sha256: r.head_hash });
 }
 
@@ -668,9 +698,129 @@ async function transferOwner(env, r, me, mid) {
 
 async function rotateKey(env, r, me) {
     const key = randomKey(32);
-    await env.DB.prepare("UPDATE members SET key_hash = ? WHERE realm_id = ? AND member_id = ?")
-        .bind(await sha256hex(key), r.id, me.member_id).run();
+    // (a new key shuts out everyone who had the old one: a legacy membership can't be got back with Steam either until
+    // its next game says whose it is, or a friend it was once lent to could)
+    await env.DB.batch([
+        env.DB.prepare(`UPDATE members SET key_hash = ?, legacy = CASE WHEN legacy > 0 THEN 2 ELSE 0 END
+                        WHERE realm_id = ? AND member_id = ?`).bind(await sha256hex(key), r.id, me.member_id),
+        env.DB.prepare("DELETE FROM recovered_keys WHERE realm_id = ? AND member_id = ?").bind(r.id, me.member_id),
+    ]);
     return json({ member_id: me.member_id, key });
+}
+
+// ---- a lost key: VERIFY WITH STEAM ----
+// The connector starts a sign-in here (a one-time state), the player signs in at Steam, Steam sends them back to the
+// connector's loopback address with a signed answer and the connector hands it in. Steam itself then says whether it
+// signed it (check_authentication); only after that does each invited membership of that SteamID get a new key.
+// (members.steam_id is what the game claimed when it made the Realm or took the invite: a row made in this account's
+// name by someone else is re-keyed to it too, which shows its Realm to the account's owner and takes it from whoever
+// made it. Hosting never changes it. A `legacy` row, from before that was so, may hold the account of a friend who
+// hosted with a borrowed key: there no key is replaced, each account that signs in gets one of its own beside the first
+// (`recovered_keys`), so nobody's sign-in locks anybody out. With one place for "the key before", a friend signing in
+// after the owner did took the owner's new key away: Sentinel review 2026-12-29.)
+
+async function startRecovery(env, request) {
+    await limit(env, request, "recover");
+    const state = randomKey(24), t = now();
+    await env.DB.prepare("INSERT INTO recoveries (state_hash, created_at, expires_at) VALUES (?, ?, ?)")
+        .bind(await sha256hex(state), t, t + recoverSeconds).run();
+    return json({ state, expires_in: recoverSeconds }, 201);
+}
+
+// everything that can be checked without asking Steam: the SteamID it claims, or null
+function steamClaim(o, state, host, t) {
+    if (o === null || typeof o !== "object" || Array.isArray(o)) return null;
+    for (const [k, v] of Object.entries(o)) if (!OPENID_FIELDS.has(k) || typeof v !== "string" || v.length > 512) return null;
+    if (o["openid.ns"] !== "http://specs.openid.net/auth/2.0" || o["openid.mode"] !== "id_res"
+        || o["openid.op_endpoint"] !== STEAM_OPENID) return null;
+    const id = /^https:\/\/steamcommunity\.com\/openid\/id\/(\d{17})$/.exec(o["openid.claimed_id"] || "");
+    if (!id || o["openid.identity"] !== o["openid.claimed_id"]) return null;
+    // (a sign-in made for another site, for another Realms server - which could have passed a state of ours on - or for
+    // another of our sign-ins, is worth nothing here)
+    const to = o["openid.return_to"] || "";
+    let back;
+    try { back = new URL(to); } catch { return null; }
+    if (back.protocol !== "http:" || (back.hostname !== "localhost" && back.hostname !== "127.0.0.1") || !back.port
+        || back.username || back.password || /[?#]/.test(to) || back.pathname !== `/surrounsync/${host}/${state}`) return null;
+    const signed = (o["openid.signed"] || "").split(",");
+    if (!OPENID_SIGNED.every((f) => signed.includes(f))) return null;
+    const at = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/.exec(o["openid.response_nonce"] || "");
+    // (written so that an unreadable date is refused too)
+    if (!at || !(t - Date.parse(at[0]) / 1000 <= NONCE_SECONDS)) return null;
+    return id[1];
+}
+
+// Steam's own word on its signature: true, false, or null when Steam can't be asked
+async function steamSays(env, openid) {
+    // (tests: a stand-in on this PC; an address anywhere else is ignored)
+    const url = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\//.test(env.STEAM_OPENID_URL || "") ? env.STEAM_OPENID_URL : STEAM_OPENID;
+    try {
+        const r = await fetch(url, {
+            method: "POST", redirect: "manual", signal: AbortSignal.timeout(STEAM_TIMEOUT_MS),
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ ...openid, "openid.mode": "check_authentication" }).toString(),
+        });
+        if (r.status >= 500 || r.status === 429) return null;
+        if (r.status !== 200) return false;
+        return (await r.text()).split("\n").some((line) => line.trim() === "is_valid:true");
+    } catch { return null; }
+}
+
+// { state, openid: { "openid.*": ... }, have: [Realm ids whose key already works on that PC] }
+async function finishRecovery(env, request) {
+    await limit(env, request, "recover_finish");
+    const b = await body(request, MAX_RECOVER_JSON);
+    if (typeof b.state !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(b.state)) fail(400, "bad_input", "state missing");
+    if (b.have !== undefined && (!Array.isArray(b.have) || b.have.length > MAX_HAVE)) fail(400, "bad_input", "bad have list");
+    const have = new Set((b.have || []).map(realmId));
+    const t = now(), h = await sha256hex(b.state);
+    // used up in the same statement that checks it: one sign-in, one answer
+    const row = await env.DB.prepare("DELETE FROM recoveries WHERE state_hash = ? AND expires_at > ? RETURNING created_at, expires_at")
+        .bind(h, t).first();
+    if (!row) fail(403, "not_verified", "that sign-in has expired or was already used");
+    const steam = steamClaim(b.openid, b.state, new URL(request.url).host, t);
+    if (!steam) fail(403, "not_verified", "that isn't a Steam sign-in for this");
+    const valid = await steamSays(env, b.openid);
+    if (valid === null) {
+        // nothing was decided: the same answer may be handed in again while the sign-in lasts
+        await env.DB.prepare("INSERT OR IGNORE INTO recoveries (state_hash, created_at, expires_at) VALUES (?, ?, ?)")
+            .bind(h, row.created_at, row.expires_at).run();
+        fail(502, "steam_down", "Steam can't be reached to check the sign-in, try again shortly");
+    }
+    if (!valid) fail(403, "not_verified", "Steam didn't confirm the sign-in");
+
+    // one membership per Realm: the owner's row, else the one seen last. The oldest Realms first: anyone can make new
+    // ones in this account's name, and those would take the places of the real ones.
+    // A legacy one this account got back before counts too, whoever hosted last since (review 2026-12-29: an owner who
+    // lost the key again after a friend's game found nothing); memberships in its own name go first
+    const { results } = await env.DB.prepare(
+        `SELECT m.realm_id, m.member_id, m.role, m.legacy, r.name FROM members m JOIN realms r ON r.id = m.realm_id
+         WHERE (m.realm_id, m.member_id) IN (SELECT realm_id, member_id FROM members WHERE steam_id = ?1
+                                             UNION ALL SELECT realm_id, member_id FROM recovered_keys WHERE steam_id = ?1)
+           AND (m.steam_id = ?1 OR m.legacy = 1) AND m.via IS NULL AND m.legacy < 2
+         ORDER BY r.created_at, r.id, m.steam_id = ?1 DESC, m.role = 'owner' DESC, COALESCE(m.last_seen, 0) DESC, m.created_at DESC
+         LIMIT ?2`).bind(steam, MAX_RECOVER_ROWS).all();
+    const realms = [], hosting = [], seen = new Set();
+    for (const x of results) {
+        if (seen.has(x.realm_id)) continue;
+        seen.add(x.realm_id);
+        if (have.has(x.realm_id) || realms.length >= MAX_RECOVER) continue;
+        const key = randomKey(32);
+        // never while that member is hosting: their running game would lose its key mid-session (one statement, so a
+        // claim can't slip in between)
+        const free = `NOT EXISTS (SELECT 1 FROM realms WHERE id = ?2 AND lease_token IS NOT NULL AND lease_expires > ?4 AND lease_member = ?3)`;
+        const put = x.legacy === 0
+            ? env.DB.prepare(`UPDATE members SET key_hash = ?1 WHERE realm_id = ?2 AND member_id = ?3 AND legacy = 0 AND ${free}`)
+                .bind(await sha256hex(key), x.realm_id, x.member_id, now())
+            : env.DB.prepare(`INSERT INTO recovered_keys (realm_id, member_id, steam_id, key_hash)
+                              SELECT realm_id, member_id, ?5, ?1 FROM members WHERE realm_id = ?2 AND member_id = ?3 AND legacy = 1 AND ${free}
+                              ON CONFLICT (realm_id, member_id, steam_id) DO UPDATE SET key_hash = excluded.key_hash`)
+                .bind(await sha256hex(key), x.realm_id, x.member_id, now(), steam);
+        const res = await put.run();
+        if (res.meta.changes !== 1) { hosting.push(x.name); continue; }
+        realms.push({ realm_id: x.realm_id, code: realmCode(x.realm_id), name: x.name, role: x.role, member_id: x.member_id, key });
+    }
+    return json({ steam_id: steam, realms, hosting });
 }
 
 // ---- message of the day: one message from the mod's makers to every player ----
@@ -875,6 +1025,8 @@ async function route(request, env) {
     if (p.length === 1 && m === "GET") return json({ service: "surrounsync-realms", time: now() });
     if (p[1] === "realms" && p.length === 2 && m === "POST") return createRealm(env, request);
     if (p[1] === "invites" && p[2] === "redeem" && p.length === 3 && m === "POST") return redeem(env, request);
+    if (p[1] === "recover" && p.length === 2 && m === "POST") return startRecovery(env, request);
+    if (p[1] === "recover" && p[2] === "finish" && p.length === 3 && m === "POST") return finishRecovery(env, request);
     if (p[1] === "motd" && p.length === 2) {
         if (m === "GET") return getMotd(env);
         if (m === "PUT") return setMotd(env, request);
@@ -927,6 +1079,7 @@ export default {
     async fetch(request, env) {
         leaseSeconds = Number(env.LEASE_SECONDS) || LEASE_SECONDS;
         listStale = Number(env.LIST_STALE_SECONDS) || LIST_STALE_SECONDS;
+        recoverSeconds = Number(env.RECOVER_SECONDS) || RECOVER_SECONDS;
         try {
             return await route(request, env);
         } catch (e) {
@@ -940,6 +1093,10 @@ export default {
         await env.DB.batch([
             env.DB.prepare("DELETE FROM invites WHERE expires_at < ? OR used_at < ?").bind(t, t - INVITE_SECONDS),
             env.DB.prepare("DELETE FROM hits WHERE reset_at < ?").bind(t),
+            env.DB.prepare("DELETE FROM recoveries WHERE expires_at < ?").bind(t),
+            // (keys of memberships that are gone: worthless without one, see member())
+            env.DB.prepare(`DELETE FROM recovered_keys WHERE NOT EXISTS (SELECT 1 FROM members m
+                            WHERE m.realm_id = recovered_keys.realm_id AND m.member_id = recovered_keys.member_id)`),
             env.DB.prepare("DELETE FROM members WHERE via = 'public' AND COALESCE(last_seen, created_at) < ?").bind(t - PUBLIC_UNSEEN_SECONDS),
             env.DB.prepare("DELETE FROM members WHERE via = 'public' AND last_seen IS NULL AND created_at < ?")
                 .bind(t - (Number(env.PUBLIC_NEVER_SEEN_SECONDS) || PUBLIC_NEVER_SEEN_SECONDS)),

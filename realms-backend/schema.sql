@@ -44,8 +44,21 @@ CREATE TABLE IF NOT EXISTS members (
     char_hash  TEXT,
     char_size  INTEGER,
     via        TEXT,                          -- NULL = owner or invited, 'public' = joined from the server list
+    legacy     INTEGER NOT NULL DEFAULT 1,    -- 1 = from before 2026-12-29: steam_id is whoever hosted last, maybe with a
+                                              -- borrowed key; 2 = its key was changed since: bound at its next game; 0 = bound
     PRIMARY KEY (realm_id, member_id)
 );
+
+-- A legacy = 1 membership got back with Steam: a key for each account that signed in, beside the one in members, so no
+-- sign-in locks anybody out. A changed key (POST /key) ends them all.
+CREATE TABLE IF NOT EXISTS recovered_keys (
+    realm_id   TEXT NOT NULL,
+    member_id  TEXT NOT NULL,
+    steam_id   TEXT NOT NULL,                 -- the account Steam confirmed
+    key_hash   TEXT NOT NULL,
+    PRIMARY KEY (realm_id, member_id, steam_id)
+);
+CREATE INDEX IF NOT EXISTS recovered_keys_steam ON recovered_keys (steam_id);
 
 CREATE TABLE IF NOT EXISTS invites (
     code_hash  TEXT PRIMARY KEY,              -- sha256 of the invite code
@@ -56,6 +69,14 @@ CREATE TABLE IF NOT EXISTS invites (
     used_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS invites_realm ON invites (realm_id);
+
+-- A Steam sign-in started to get a lost key back (VERIFY WITH STEAM); used up by its answer, else gone when it expires.
+CREATE TABLE IF NOT EXISTS recoveries (
+    state_hash TEXT PRIMARY KEY,              -- sha256 of the one-time state in the sign-in's return address
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS members_steam ON members (steam_id);
 
 CREATE TABLE IF NOT EXISTS generations (
     realm_id   TEXT NOT NULL,

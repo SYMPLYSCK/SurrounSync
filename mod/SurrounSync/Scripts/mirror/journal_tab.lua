@@ -83,6 +83,23 @@ local function vis_hit(w, on) pcall(function() w:SetVisibility(on and 0 or 1) en
 local function set(t, s) pcall(function() t:SetText(FText(s)) end) end
 local function tilt(w, angle) pcall(function() w:SetRenderTransformAngle(angle) end) end
 
+-- The guests' names cut to `most` bytes. Names that would then read the same show their ends ("Tes.st3"): the button
+-- has to say who it removes (kit 2026-12-29: five guests on the REALMS page were "Test-g." all five).
+local function short_names(guests, most)
+    local out, times = {}, {}
+    for i, p in ipairs(guests) do
+        local s = p.name or "?"
+        out[i] = #s > most and util.utf8_cut(s, most - 1) .. "." or s
+        times[out[i]] = (times[out[i]] or 0) + 1
+    end
+    local all = {}
+    for i, p in ipairs(guests) do
+        local s = p.name or "?"
+        all[i] = #s > most and times[out[i]] > 1 and util.utf8_cut(s, most - 4) .. "." .. s:sub(utf8.offset(s, -3) or 1) or out[i]
+    end
+    return all
+end
+
 local function find(tree, name, owner)
     local w
     if owner then pcall(function() w = owner[name] end) end
@@ -275,13 +292,18 @@ local function build_content(page, qtree, qpage)
     u.clear_allowed, u.clear_allowed_t = button("", 18); vadd(u.friends_box, u.clear_allowed, 4)
     -- the host's guests, each with KICK (pressed twice: the first press asks "SURE?")
     u.guests_title = text("PLAYERS IN YOUR WORLD", 26, DARK_RED); vadd(u.friends_box, u.guests_title, 6)
-    u.guests = {}
-    for i = 1, 3 do
+    -- (up to three guests: one a line. More: two a line, so the chat under them stays on the page)
+    u.guests, u.guest_rows = {}, {}
+    for r = 1, 3 do
         local gr = new("HorizontalBox", S.tree, "Guest"); vadd(u.friends_box, gr, 2)
-        local name = text("", 22)
-        local b, bt = button("KICK", 20)
-        hadd(gr, name); hadd(gr, b, 14)
-        u.guests[i] = { row = gr, name = name, btn = b, btn_t = bt }
+        u.guest_rows[r] = gr
+        for c = 1, 2 do
+            local cell = new("HorizontalBox", S.tree, "GuestCell"); hadd(gr, cell, c == 2 and 24 or nil)
+            local name = text("", 22)
+            local b, bt = button("KICK", 20)
+            hadd(cell, name); hadd(cell, b, 14)
+            u.guests[#u.guests + 1] = { row = cell, name = name, btn = b, btn_t = bt }
+        end
     end
     local gt = new("HorizontalBox", S.tree, "GamesTitle"); vadd(u.friends_box, gt, 10)
     u.games_title = gt
@@ -403,7 +425,8 @@ local function build_settings(page)
         local tag = text("", SET_FONT, TAG_COLOR)   -- e.g. SyncFX's "Optimizes Performance": collapsed on rows without one
         local label = text("", SET_FONT)
         local b, bt = button("OFF", SET_FONT, DARK_RED)
-        -- a second button on rows that have one (CONTROLLER: BINDINGS), on the same line so no height is added
+        -- a second button on rows that have one (NAME TAGS: ARROW, CONTROLLER: BINDINGS), on the same line so no
+        -- height is added
         local b2, bt2 = button("", SET_FONT, DARK_RED)
         hadd(row, tag); hadd(row, label); hadd(row, b, 24); hadd(row, b2, 24)
         vis_hit(b2, false)
@@ -629,6 +652,8 @@ local function tab_box_x(id)
     for _, t in ipairs(REALM_TABS) do if t.id == id then return t.box_x or 380.0 end end
     return 380.0
 end
+local CODE_HELP = "Paste an invite code or your Realm key. Lost a Realm on this PC? Sign in through Steam and it comes back."
+local VERIFY_HELP = "Sign in to Steam in the window that opened, then come back here. Nothing opened? OPEN IN BROWSER."
 local SV_ROWS = 4   -- public Realms per page of the SERVERS tab (more: PREV / NEXT)
 local RB_ROWS = 4   -- Realm character backups per page of the BACKUPS tab (more: NEWER / OLDER)
 local function sized(w, width)
@@ -759,8 +784,14 @@ local function build_realms(page, qtree, qpage, itree, ipage)
     local mk = new("HorizontalBox", S.tree, "RealmCreate"); vadd(fresh, mk, 6)
     u.realms_name = input("RealmName", "name your Realm", 22, 300); hadd(mk, u.realms_name)
     u.realms_create = button("CREATE", 22, DARK_RED); hadd(mk, u.realms_create, 18)
-    vadd(fresh, text("GOT AN INVITE?", 26, DARK_RED), 22)
-    vadd(fresh, text("Paste a friend's invite code, or your own Realm key from another PC.", 15, GREY, 540), 2)
+    -- VERIFY WITH STEAM (a Realm whose key is gone from this PC, realmmembers.lua) sits on this title's line, its one
+    -- line of help with the text below: the folder has no room for another row under the code box
+    local got = new("HorizontalBox", S.tree, "RealmVerify"); vadd(fresh, got, 22)
+    hadd(got, text("GOT AN INVITE?", 26, DARK_RED))
+    u.realms_verify = button("VERIFY WITH STEAM", 18, DARK_RED); hadd(got, u.realms_verify, 22)
+    u.realms_verify_web = button("OPEN IN BROWSER", 16, DARK_RED); hadd(got, u.realms_verify_web, 18)
+    u.realms_verify_no = button("CANCEL", 16, GREY); hadd(got, u.realms_verify_no, 18)
+    u.realms_code_help = text(CODE_HELP, 15, GREY, 540); vadd(fresh, u.realms_code_help, 2)
     local add = new("HorizontalBox", S.tree, "RealmAdd"); vadd(fresh, add, 6)
     u.realms_code = input("RealmCode", "XXXX-XXXX-XXXX-XXXX", 22, 300); hadd(add, u.realms_code)
     u.realms_add = button("ADD REALM", 22, DARK_RED); hadd(add, u.realms_add, 18)
@@ -816,7 +847,7 @@ local function build_realms(page, qtree, qpage, itree, ipage)
     u.realms_kick_row = kr
     hadd(kr, text("KICK", 18, DARK_RED))
     u.realms_kicks = {}
-    for i = 1, 3 do
+    for i = 1, require("mirror.version").MAX_PLAYERS - 1 do
         local b, t = button("", 16, GREY); hadd(kr, b, i == 1 and 12 or 10)
         u.realms_kicks[i] = { btn = b, t = t }
     end
@@ -1205,14 +1236,13 @@ local function refresh_realms()
         vis_hit(u.realms_bring, q == nil and tp == nil)
         local guests = m.hosting and cm.guests or {}
         vis_hit(u.realms_kick_row, #guests > 0)
+        local names = short_names(guests, #guests > 3 and 7 or 12)   -- (one line for all of them: more guests, shorter names)
         for i, k in ipairs(u.realms_kicks) do
             local p = guests[i]
             vis_hit(k.btn, p ~= nil)
             if p then
                 if k.armed and (k.armed.id ~= p.id or clock > k.armed.at + 4) then k.armed = nil end
-                local nm = p.name or "?"
-                if #nm > 12 then nm = util.utf8_cut(nm, 11) .. "." end
-                set(k.t, k.armed and "SURE?" or nm)
+                set(k.t, k.armed and "SURE?" or names[i])
             end
         end
         -- (the KICK row takes the second chat line's room: three lines ran past the folder's bottom, measured in-game)
@@ -1258,6 +1288,10 @@ local function refresh_realms()
     vis_hit(u.realms_prev, pages > 1); vis_hit(u.realms_next, pages > 1); vis(u.realms_page_t, pages > 1)
     set(u.realms_page_t, u.realms_page .. " / " .. pages)
     vis_hit(u.realms_create, on); vis_hit(u.realms_add, on)
+    local verifying = require("mirror.realmmembers").verifying()
+    vis_hit(u.realms_verify, on and not verifying)
+    vis_hit(u.realms_verify_web, verifying); vis_hit(u.realms_verify_no, verifying)
+    set(u.realms_code_help, verifying and VERIFY_HELP or CODE_HELP)
 end
 
 local function settings_list(m)
@@ -1549,11 +1583,16 @@ local function refresh()
     end
     local guests = (not inert and m.guests) or {}
     vis(u.guests_title, #guests > 0)
+    local two = #guests > #u.guest_rows   -- two a line; else each line's first cell
+    for r, row in ipairs(u.guest_rows) do vis_hit(row, guests[two and 2 * r - 1 or r] ~= nil) end
+    local names = two and short_names(guests, 12)
     for i, g in ipairs(u.guests) do
-        local p = guests[i]
+        local p = nil
+        if two then p = guests[i] elseif i % 2 == 1 then p = guests[(i + 1) // 2] end
+        g.p = p
         vis_hit(g.row, p ~= nil)
         if p then
-            set(g.name, p.name)
+            set(g.name, names and names[i] or p.name or "?")
             if g.armed and (g.armed.id ~= p.id or clock > g.armed.at + 4) then g.armed = nil end
             set(g.btn_t, g.armed and "SURE?" or "KICK")
         end
@@ -1839,6 +1878,12 @@ local function tick_body(dt)
         if clicked(u.realms_rules) and (rm.hosting or rm.visiting) then
             set_view("settings"); u.set_back, u.set_tab = "realms", "host"; refresh(); return
         end
+        local c_verify, c_web, c_stop = clicked(u.realms_verify), clicked(u.realms_verify_web), clicked(u.realms_verify_no)
+        if c_verify or c_web or c_stop then
+            local mm = require("mirror.realmmembers")
+            if c_verify then mm.verify() elseif c_web then mm.verify_browser() else mm.verify_cancel() end
+            ctx.refresh_now = true
+        end
         local function typed(box)
             local txt = ""
             pcall(function() txt = box:GetText():ToString() end)
@@ -1871,8 +1916,11 @@ local function tick_body(dt)
             local opts = S.model and settings_list(S.model) or {}
             for i, r in ipairs(u.set_rows) do
                 if opts[i] and clicked(r.btn) then a.setting(opts[i].key, u.set_tab); ctx.refresh_now = true end
-                -- (CONTROLLER's BINDINGS: the BINDINGS tab)
-                if opts[i] and opts[i].extra and clicked(r.btn2) then tab("binds") end
+                -- (NAME TAGS' ARROW: a setting of its own; CONTROLLER's BINDINGS: the BINDINGS tab)
+                if opts[i] and opts[i].extra and clicked(r.btn2) then
+                    if opts[i].extra_key then a.setting(opts[i].extra_key, u.set_tab); ctx.refresh_now = true
+                    else tab("binds") end
+                end
             end
         end
         -- (fast on BINDINGS while SET waits: the row shows the new button as soon as it's pressed)
@@ -1913,7 +1961,7 @@ local function tick_body(dt)
     end
     if (mdl.allowed or 0) > 0 and clicked(u.clear_allowed) then a.clear_allowed(); ctx.refresh_now = true end
     for i, g in ipairs(u.guests) do
-        local p = (mdl.guests or {})[i]
+        local p = g.p   -- (the player this cell shows)
         if p and clicked(g.btn) then
             if g.armed and g.armed.id == p.id then g.armed = nil; a.kick(p.id, p.name)
             else g.armed = { id = p.id, at = clock } end

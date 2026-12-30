@@ -3,6 +3,7 @@
 Start it with a short lease so expiry can be tested:
     npx wrangler dev --local --port 8787 --persist-to .wrangler/test-state --var LEASE_SECONDS:3
 after `npm run db:local` on a fresh .wrangler/test-state. Then: python -I test/test_api.py [base_url]
+(the lost-key checks need more: see recovery_checks)
 """
 import hashlib
 import json
@@ -424,6 +425,326 @@ def report_post_checks():
         srv.shutdown()
 
 
+def sql(command):
+    """one statement on the test server's own database (REALMS_TEST_STATE: its --persist-to folder)"""
+    import shutil
+    import subprocess
+    r = subprocess.run([shutil.which("npx") or shutil.which("npx.cmd"), "wrangler", "d1", "execute", "surrounsync-realms", "--local",
+                        "--persist-to", os.environ["REALMS_TEST_STATE"], "--command", command],
+                       cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."), capture_output=True, stdin=subprocess.DEVNULL)
+    check("(setup) " + command.split(" WHERE")[0], r.returncode == 0, r.stderr[-300:])
+
+
+def legacy_checks(new, start, assertion, finish, status, keys):
+    """Memberships from before 2026-12-29 hold the account that hosted last, maybe a friend with a borrowed key: that
+    friend's sign-in took the Realm from its owner (pre-release check 2026-12-29)."""
+    if not os.environ.get("REALMS_TEST_STATE"):
+        print("skip legacy memberships: REALMS_TEST_STATE not set")
+        return
+    owner, friend = "76561190000000401", "76561190000000402"
+    E = new("Recovery Legacy", owner)
+    rid = E["realm_id"]
+
+    def host(auth, steam):
+        t = j(call("POST", "/v1/realms/%s/lease" % rid, {"steam_id": steam, "name": "Host"}, auth=auth)).get("lease_token", "")
+        call("DELETE", "/v1/realms/%s/lease" % rid, auth=auth, headers={"x-lease-token": t})
+
+    def recover(steam):
+        s = start()
+        return keys(finish(s, assertion(s, steam))).get(rid)
+
+    sql("UPDATE members SET legacy = 1, steam_id = '%s' WHERE realm_id = '%s'" % (friend, rid))
+    F = recover(friend)
+    check("legacy: a friend who once hosted with the owner's key signs in: the owner's key still works",
+          F is not None and status(rid, E)[0] == 200 and status(rid, F)[0] == 200, F)
+    F2 = recover(friend)
+    check("legacy: ...also after a second sign-in", F2 is not None and status(rid, E)[0] == 200 and status(rid, F2)[0] == 200
+          and status(rid, F)[0] == 403, F2)
+    host(E, owner)
+    stranger = "76561190000000404"
+    check("legacy: the owner hosts: an account that never had it gets nothing", recover(stranger) is None)
+    E2 = recover(owner)
+    check("legacy: ...the owner's does, and the key they had goes on working", E2 is not None and E2["role"] == "owner"
+          and status(rid, E)[0] == 200 and status(rid, E2)[0] == 200, E2)
+    # Sentinel review 2026-12-29: with one place for "the key before", the friend's next sign-in took the owner's new key
+    # away, and the owner, who had lost the first one, was out for good
+    host(E, friend)
+    F3 = recover(friend)
+    check("legacy: a friend signing in after the owner did leaves the owner's new key alone", F3 is not None
+          and [status(rid, x)[0] for x in (E, E2, F3)] == [200] * 3 and status(rid, F2)[0] == 403, F3)
+    third = "76561190000000403"
+    host(E, third)
+    T3 = recover(third)
+    check("legacy: ...and so does a third account", T3 is not None and [status(rid, x)[0] for x in (E, E2, F3, T3)] == [200] * 4, T3)
+    # the third account hosted last: found by the row alone, the owner got nothing here (Sentinel review 2026-12-29)
+    E4 = recover(owner)
+    check("legacy: the owner gets it back again after others hosted, which ends only their own last key", E4 is not None
+          and E4["role"] == "owner" and status(rid, E2)[0] == 403 and [status(rid, x)[0] for x in (E, E4, F3, T3)] == [200] * 4, E4)
+    sql("INSERT INTO members (realm_id, member_id, key_hash, steam_id, name, role, created_at) "
+        "VALUES ('%s', 'friendsown', 'none', '%s', 'Friend', 'member', 1)" % (rid, friend))
+    own = recover(friend)
+    check("legacy: a friend with a membership of their own gets that one, not the owner's", own is not None
+          and own["role"] == "member" and own["member_id"] == "friendsown" and status(rid, F3)[0] == 200, own)
+    sql("DELETE FROM members WHERE realm_id = '%s' AND member_id = 'friendsown'" % rid)
+    K = j(call("POST", "/v1/realms/%s/key" % rid, auth=E))
+    check("legacy: a changed key shuts out every earlier one", status(rid, K)[0] == 200
+          and [status(rid, x)[0] for x in (E, E2, E4, F, F2, F3, T3)] == [403] * 7)
+    check("legacy: ...and no sign-in brings it back before its next game", recover(friend) is None and recover(owner) is None
+          and status(rid, K)[0] == 200)
+    host(K, owner)
+    host(K, friend)
+    check("legacy: that game ties it to the owner's account for good", recover(friend) is None)
+    K2 = recover(owner)
+    check("legacy: ...and a new key replaces the old one, as for a new membership", K2 is not None and status(rid, K2)[0] == 200
+          and status(rid, K)[0] == 403, K2)
+    call("DELETE", "/v1/realms/" + rid, auth=K2)
+
+
+def recovery_checks():
+    """VERIFY WITH STEAM: a lost key comes back once Steam confirms the account. Steam is a stand-in here, on
+    REALMS_TEST_STEAM_PORT, and the server must be run with --var STEAM_OPENID_URL:http://127.0.0.1:<that port>/openid/login
+    --var RECOVER_SECONDS:5. Without the port nothing of this runs: the server would ask the real Steam."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qsl
+    port = os.environ.get("REALMS_TEST_STEAM_PORT")
+    if not port:
+        print("skip recovery: REALMS_TEST_STEAM_PORT not set")
+        return
+    asked = []
+
+    class Steam(BaseHTTPRequestHandler):
+        def do_POST(self):
+            form = dict(parse_qsl(self.rfile.read(int(self.headers.get("content-length") or 0)).decode(), keep_blank_values=True))
+            asked.append(form)
+            sig = form.get("openid.sig")
+            if sig == "slow":
+                time.sleep(12)
+            body = ("ns:http://specs.openid.net/auth/2.0\nis_valid:%s\n" % ("false" if sig == "forged" else "true")).encode()
+            try:
+                self.send_response(503 if sig == "down" else 200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass   # (the server gave up waiting)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", int(port)), Steam)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    S = ["7656119000000030%d" % i for i in range(8)]
+    hops = [0]
+
+    def ip():   # a new address each time: creating and starting a sign-in are limited per address
+        hops[0] += 1
+        return {"cf-connecting-ip": "198.51.%d.%d" % (100 + hops[0] // 250, hops[0] % 250 + 1)}
+    home = "http://localhost:51234/surrounsync/" + BASE.split("//")[1].split("/")[0] + "/"
+
+    def new(name, steam):
+        return j(call("POST", "/v1/realms", {"name": name, "steam_id": steam, "player_name": "Own", "format": 1,
+                                             "protocol": 58, "mod_version": "1.0.0", "game_build": "123"}, headers=ip()))
+
+    def invite(owner, steam):
+        code = j(call("POST", "/v1/realms/%s/invites" % owner["realm_id"], auth=owner))["invite"]
+        return j(call("POST", "/v1/invites/redeem", {"invite": code, "steam_id": steam, "player_name": "Mem"}, headers=ip()))
+
+    def start():
+        return j(call("POST", "/v1/recover", headers=ip())).get("state", "")
+
+    def assertion(state, steam, **over):
+        claimed = "https://steamcommunity.com/openid/id/" + steam
+        o = {"openid.ns": "http://specs.openid.net/auth/2.0", "openid.mode": "id_res",
+             "openid.op_endpoint": "https://steamcommunity.com/openid/login", "openid.claimed_id": claimed,
+             "openid.identity": claimed, "openid.return_to": home + state,
+             "openid.response_nonce": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "abc",
+             "openid.assoc_handle": "1234567890",
+             "openid.signed": "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle",
+             "openid.sig": "c2ln+bmF0/dXJl="}
+        for k, v in over.items():
+            o["openid." + k] = v
+        return o
+
+    def finish(state, openid, have=None, headers=None):
+        return call("POST", "/v1/recover/finish", {"state": state, "openid": openid, "player_name": "Own", "have": have or []},
+                    headers=headers or ip())
+
+    def status(rid, who):
+        return call("GET", "/v1/realms/" + rid, auth=who)
+
+    def keys(resp):   # realm id -> a member's auth out of a finish answer
+        return {x["realm_id"]: x for x in j(resp).get("realms", [])}
+
+    try:
+        A = new("Recovery One", S[1])            # S1 owns it
+        B = new("Recovery Two", S[2])            # S2 owns it, S1 is a member
+        rid, rid2 = A["realm_id"], B["realm_id"]
+        A2 = invite(B, S[1])
+        C = new("Recovery List", S[3])           # S1 joined this one from the server list: never re-keyed
+        call("PUT", "/v1/realms/%s/public" % C["realm_id"], {"public": True}, auth=C, headers=ip())
+        L = j(call("POST", "/v1/realms/%s/join" % C["realm_id"], {"steam_id": S[1], "player_name": "Own"}, headers=ip()))
+        lease = j(call("POST", "/v1/realms/%s/lease" % rid, {"steam_id": S[1], "name": "Own"}, auth=A))["lease_token"]
+        world = b"recovery-world" * 100
+        upload(rid, A, lease, 1, world)
+        call("DELETE", "/v1/realms/%s/lease" % rid, auth=A, headers={"x-lease-token": lease})
+        # an invited member whose game claims S1's id while hosting: that membership stays S4's
+        other = invite(A, S[4])
+        t2 = j(call("POST", "/v1/realms/%s/lease" % rid, {"steam_id": S[1], "name": "Mem"}, auth=other))["lease_token"]
+        call("DELETE", "/v1/realms/%s/lease" % rid, auth=other, headers={"x-lease-token": t2})
+
+        s = call("POST", "/v1/recover", headers=ip())
+        state = j(s).get("state", "")
+        check("recover: a sign-in starts with a state and its life", s[0] == 201 and len(state) == 32 and j(s).get("expires_in") == 5, s)
+        check("recover: a have list that isn't one is refused", finish(state, assertion(state, S[1]), "x")[0] == 400)
+        o = assertion(state, S[1])
+        r = finish(state, o)
+        got = keys(r)
+        check("recover: ...and doesn't use the sign-in up; both invited Realms come back, the list one doesn't",
+              r[0] == 200 and sorted(got) == sorted([rid, rid2]) and j(r).get("steam_id") == S[1] and j(r).get("hosting") == [], r[:2])
+        new_a, new_b = got.get(rid, A), got.get(rid2, A2)
+        check("recover: the owner's key: owner still, same member id",
+              new_a["role"] == "owner" and new_a["member_id"] == A["member_id"] and new_a["key"] != A["key"]
+              and new_a["name"] == "Recovery One" and new_a["code"] == A["code"], (new_a.get("role"), new_a.get("member_id")))
+        check("recover: the member's: member still, same member id", new_b["role"] == "member" and new_b["member_id"] == A2["member_id"])
+        st = status(rid, new_a)
+        check("recover: the new key opens the Realm as its owner", st[0] == 200 and j(st)["you"]["role"] == "owner", st[:2])
+        check("recover: ...with the world there", call("GET", "/v1/realms/%s/world" % rid, auth=new_a)[1] == world)
+        check("recover: the old keys are refused", status(rid, A)[0] == 403 and status(rid2, A2)[0] == 403)
+        check("recover: other members and list memberships keep theirs",
+              status(rid, other)[0] == 200 and status(C["realm_id"], L)[0] == 200 and status(rid2, B)[0] == 200)
+        sent = dict(o, **{"openid.mode": "check_authentication"})
+        check("recover: Steam is asked once, with the fields as they came", asked == [sent], [sorted(x) for x in asked])
+        A, A2 = new_a, new_b
+
+        def refused(label, over=None, raw=None, asks=0, code=403):
+            st_ = start()
+            n = len(asked)
+            body = raw(st_) if raw else assertion(st_, S[1], **over(st_))
+            r = finish(st_, body)
+            check("recover: refused - " + label, r[0] == code and j(r).get("error") == "not_verified" and len(asked) == n + asks,
+                  (r[:2], len(asked) - n))
+            return st_
+
+        n = len(asked)
+        r = finish(state, assertion(state, S[1]))
+        check("recover: refused - a replayed sign-in", r[0] == 403 and j(r).get("error") == "not_verified" and len(asked) == n, r[:2])
+        there = home[len("http://localhost:51234"):]   # "/surrounsync/<this server>/"
+        for to in ("https://example.com" + there + "%s", "http://example.com:51234" + there + "%s",
+                   "http://127.0.0.1.example.com:51234" + there + "%s", "http://me@localhost:51234" + there + "%s",
+                   "http://localhost" + there + "%s", "https://localhost:51234" + there + "%s",
+                   home + "%s?x=1", home.replace("/surrounsync/", "/other/") + "%s", home + "x%s",
+                   # (a state of ours that another Realms server passed on to its own player)
+                   "http://localhost:51234/surrounsync/realms.example.com/%s", "http://localhost:51234/surrounsync/%s"):
+            refused("return_to " + to, over=lambda st_, to=to: {"return_to": to % st_})
+        refused("another sign-in's return_to", over=lambda st_: {"return_to": home + state})
+        refused("a foreign op_endpoint", over=lambda st_: {"op_endpoint": "https://steamcommunity.com.example.com/openid/login"})
+        refused("claimed_id != identity", over=lambda st_: {"identity": "https://steamcommunity.com/openid/id/" + S[2]})
+        refused("a claimed_id that isn't Steam's",
+                over=lambda st_: {k: "https://example.com/openid/id/" + S[1] for k in ("claimed_id", "identity")})
+        all_signed = "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle".split(",")
+        for f in all_signed:
+            refused("%s missing from signed" % f, over=lambda st_, f=f: {"signed": ",".join(x for x in all_signed if x != f)})
+        refused("mode cancel", over=lambda st_: {"mode": "cancel"})
+        refused("not OpenID 2.0", over=lambda st_: {"ns": "http://openid.net/signon/1.1"})
+        refused("an old answer", over=lambda st_: {"response_nonce": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 660)) + "abc"})
+        refused("an unknown openid field", over=lambda st_: {"extra": "1"})
+        refused("an overlong field", over=lambda st_: {"sig": "A" * 600})
+        refused("no answer at all", raw=lambda st_: None)
+        forged = refused("Steam says is_valid:false", over=lambda st_: {"sig": "forged"}, asks=1)
+        check("recover: ...and that sign-in is used up", finish(forged, assertion(forged, S[1]))[0] == 403)
+        check("recover: nothing refused changed a key", status(rid, A)[0] == 200 and status(rid2, A2)[0] == 200)
+
+        st_ = start()
+        r = finish(st_, assertion(st_, S[1], sig="down"))
+        check("recover: Steam down: 502, nothing changed", r[0] == 502 and j(r).get("error") == "steam_down"
+              and status(rid, A)[0] == 200, r[:2])
+        r = finish(st_, assertion(st_, S[1]), [rid])
+        check("recover: ...the same sign-in works after; a Realm in `have` is left alone",
+              r[0] == 200 and list(keys(r)) == [rid2] and status(rid, A)[0] == 200, r[:2])
+        A2 = keys(r).get(rid2, A2)
+        st_ = start()
+        t0 = time.time()
+        r = finish(st_, assertion(st_, S[1], sig="slow"))
+        check("recover: Steam not answering: 502 after about 10 s", r[0] == 502 and 8 < time.time() - t0 < 20, (r[:2], time.time() - t0))
+
+        st_ = start()
+        time.sleep(6.5)
+        n = len(asked)
+        r = finish(st_, assertion(st_, S[1]))
+        check("recover: refused - an expired sign-in", r[0] == 403 and len(asked) == n and status(rid, A)[0] == 200, r[:2])
+
+        # another Steam account gets its own memberships only
+        st_ = start()
+        r = finish(st_, assertion(st_, S[3]))
+        check("recover: another Steam account gets only its own Realm",
+              list(keys(r)) == [C["realm_id"]] and status(rid, A)[0] == 200 and status(rid2, A2)[0] == 200, r[:2])
+        st_ = start()
+        r = finish(st_, assertion(st_, S[6]))
+        check("recover: an account with no Realms gets nothing", j(r) == {"steam_id": S[6], "realms": [], "hosting": []}, r[:2])
+
+        # hosting right now with the old key: left alone and reported; someone else hosting doesn't matter
+        tok = j(call("POST", "/v1/realms/%s/lease" % rid, {"steam_id": S[1], "name": "Own"}, auth=A))["lease_token"]
+        tok_b = j(call("POST", "/v1/realms/%s/lease" % rid2, {"steam_id": S[2], "name": "Bee"}, auth=B))["lease_token"]
+        st_ = start()
+        r = finish(st_, assertion(st_, S[1]))
+        check("recover: the member's own live lease is never cut; a Realm another member hosts comes back",
+              j(r).get("hosting") == ["Recovery One"] and list(keys(r)) == [rid2], r[:2])
+        check("recover: ...the host's key and lease go on working",
+              call("POST", "/v1/realms/%s/lease/heartbeat" % rid, auth=A, headers={"x-lease-token": tok})[0] == 200)
+        call("DELETE", "/v1/realms/%s/lease" % rid, auth=A, headers={"x-lease-token": tok})
+        call("DELETE", "/v1/realms/%s/lease" % rid2, auth=B, headers={"x-lease-token": tok_b})
+        st_ = start()
+        check("recover: ...and it comes back once the game ended", sorted(keys(finish(st_, assertion(st_, S[1])))) == sorted([rid, rid2]))
+
+        # a borrowed key: whoever hosted with it never becomes the one the Realm comes back to
+        D = new("Recovery Lent", S[5])
+        t5 = j(call("POST", "/v1/realms/%s/lease" % D["realm_id"], {"steam_id": S[7], "name": "Friend"}, auth=D))["lease_token"]
+        call("DELETE", "/v1/realms/%s/lease" % D["realm_id"], auth=D, headers={"x-lease-token": t5})
+        D = dict(D, key=j(call("POST", "/v1/realms/%s/key" % D["realm_id"], auth=D)).get("key", D["key"]))
+        st_ = start()
+        r = finish(st_, assertion(st_, S[7]))
+        check("recover: someone who hosted with the owner's key gets nothing", j(r).get("realms") == [] and j(r).get("hosting") == []
+              and status(D["realm_id"], D)[0] == 200, r[:2])
+        st_ = start()
+        r = finish(st_, assertion(st_, S[5]))
+        got = keys(r)
+        check("recover: ...the owner gets it back", list(got) == [D["realm_id"]] and got[D["realm_id"]]["role"] == "owner", r[:2])
+
+        legacy_checks(new, start, assertion, finish, status, keys)
+
+        # Realms someone else makes in this account's name don't take the places of the real one
+        # (made a second later: created_at is in seconds, and Realms of the same second come in no order)
+        time.sleep(1.1)
+        planted = [new("Planted %d" % i, S[5]) for i in range(31)]
+        st_ = start()
+        r = finish(st_, assertion(st_, S[5]))
+        got = keys(r)
+        check("recover: with 31 newer Realms made in the owner's name the real one still comes back",
+              D["realm_id"] in got and len(got) == 30, (r[0], len(got)))
+        # nor do ones made before it hide it for good: the next sign-in goes on where this one stopped
+        st_ = start()
+        r = finish(st_, assertion(st_, S[5]), list(got))
+        rest = keys(r)
+        check("recover: another sign-in brings the ones that didn't fit",
+              sorted(list(got) + list(rest)) == sorted([D["realm_id"]] + [x["realm_id"] for x in planted]), (r[0], len(rest)))
+        got.update(rest)
+        D = got.get(D["realm_id"], D)
+        for x in planted:
+            x = got.get(x["realm_id"], x)
+            call("DELETE", "/v1/realms/" + x["realm_id"], auth=x)
+
+        codes = [call("POST", "/v1/recover", headers={"cf-connecting-ip": "203.0.115.1"})[0] for _ in range(7)]
+        check("recover: six sign-ins an hour from one address, then 429", codes == [201] * 6 + [429], codes)
+        n = len(asked)
+        codes = [finish("A" * 32, {}, headers={"cf-connecting-ip": "203.0.115.2"})[0] for _ in range(32)]
+        check("recover: thirty answers an hour from one address, then 429", codes == [403] * 30 + [429] * 2 and len(asked) == n, codes)
+        for who, x in ((B, rid2), (C, C["realm_id"]), (D, D["realm_id"])):
+            call("DELETE", "/v1/realms/" + x, auth=who)
+    finally:
+        srv.shutdown()
+
+
 def main():
     s = call("GET", "/v1")
     check("service answers", s[0] == 200, s)
@@ -539,6 +860,7 @@ def main():
     security_checks()
     report_checks()
     report_post_checks()
+    recovery_checks()
 
     # rate limit on invite guessing (20 an hour per IP)
     codes = [call("POST", "/v1/invites/redeem", {"invite": "0000-0000-0000-0000", "steam_id": STEAM_C, "player_name": "Eve"})[0]

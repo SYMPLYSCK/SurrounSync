@@ -559,6 +559,7 @@ local function quick_take(item)
     pcall(function() item.CTRL_Down = false end)
     log.info("padinv: quick take" .. (ok and "" or (" failed - " .. tostring(e))))
 end
+padinv.quick_take = quick_take   -- (loot.lua: an item the host had no room for goes back to the bag)
 
 local function set_opacity(item, v)
     pcall(function() item:SetRenderOpacity(v) end)

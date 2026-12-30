@@ -1,10 +1,10 @@
 -- Settlement camps follow the host.
 --
 -- After every load the game's BP_SettlementManager spawns one camp prefab (a random one the first time, then the
--- saved one), but the camp of the world loaded before is never removed: it isn't a saved actor and the persistent
--- level stays loaded. So each game shows its own set (test 2026-10-25: host Settlement4, guest Settlement2 + 3).
--- The host sends which camps it has; a joined guest removes the others and spawns missing ones through their
--- spawner (BP_SettlementCampSpawner.SpawnSettlement). The host's world is never changed.
+-- saved one). The game never removes the camp of the world loaded before: it isn't a saved actor and the persistent
+-- level stays loaded (test 2026-10-25: host Settlement4, guest Settlement2 + 3). Since 2026-12-29 a load in place
+-- clears it (prefabs.clear_old). The host sends which camps it has; a joined guest removes the others and spawns
+-- missing ones through their spawner (BP_SettlementCampSpawner.SpawnSettlement). Nothing here changes the host's world.
 --
 -- The military trader too: BP_MilitaryTraderSpawner puts it at a random one of its 5 spawn points in each game
 -- (kit 2026-10-27: host at -1937,239448, guest 3.7 km away). The host sends where its trader stands; a joined

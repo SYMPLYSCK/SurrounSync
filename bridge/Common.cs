@@ -6,12 +6,127 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace SurrounSyncShared
 {
+    // Requests to the Realm server. .NET tries a server's addresses one after another and waits 21 s for one that never
+    // answers (measured 2026-12-29). On a PC whose IPv6 is set up but leads nowhere the server's two IPv6 addresses come
+    // first: every call that gives up after 20 s failed, a report upload took 44 s (DBG-20261227-003). So all addresses
+    // are tried at once before the first call, and the ones that don't answer while another does are skipped.
+    // Not for the game thread: the first call waits for the check.
+    public static class Reach
+    {
+        const int WAIT = 5000, GRACE = 1000, KEEP = 600000;   // ms: for a first answer, for the others after it, how long it counts
+        sealed class Known { public int At; public HashSet<string> Dead; }
+        static readonly Dictionary<string, Known> known = new Dictionary<string, Known>();
+        public static Action<string> Log;
+        static volatile string lastError;
+
+        public static HttpWebRequest Create(string url)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            // (failed: the request goes out as .NET does it, and says itself what is wrong)
+            try { Prepare(req); lastError = null; }
+            catch (Exception e)
+            {
+                // (once until it changes: offline, the message of the day asks every minute)
+                if (e.Message != lastError && Log != null) Log("network: couldn't check the server's addresses: " + e.Message);
+                lastError = e.Message;
+            }
+            return req;
+        }
+
+        // no answer from that server: the network may have changed, the next call checks again
+        public static void Forget(string url)
+        {
+            Uri u;
+            if (Uri.TryCreate(url, UriKind.Absolute, out u)) lock (known) known.Remove(u.Host);
+        }
+
+        static void Prepare(HttpWebRequest req)
+        {
+            Uri u = req.RequestUri;
+            IPAddress ip;
+            if (IPAddress.TryParse(u.Host.Trim('[', ']'), out ip)) return;
+            if (req.Proxy != null && !req.Proxy.IsBypassed(u)) return;   // (the proxy makes the connection)
+            Known k;
+            lock (known) known.TryGetValue(u.Host, out k);
+            if (k == null || unchecked(Environment.TickCount - k.At) > KEEP)
+            {
+                var all = Dns.GetHostAddresses(u.Host);
+                k = new Known { Dead = Dead(all, u.Port), At = Environment.TickCount };
+                lock (known) known[u.Host] = k;
+                if (k.Dead.Count > 0 && Log != null)
+                    Log("network: " + k.Dead.Count + " of the server's " + all.Length + " addresses don't answer on this PC ("
+                        + (OnlyV6(k.Dead) ? "IPv6 only" : "not only IPv6") + ") - skipped");
+            }
+            if (k.Dead.Count > 0) req.ServicePoint.BindIPEndPointDelegate = Skip;
+        }
+
+        static bool OnlyV6(IEnumerable<string> dead)
+        {
+            foreach (var a in dead) if (a.IndexOf(':') < 0) return false;
+            return true;
+        }
+
+        // (.NET goes on to the next address when this throws)
+        static IPEndPoint Skip(ServicePoint sp, IPEndPoint remote, int retry)
+        {
+            Known k;
+            lock (known) known.TryGetValue(sp.Address.Host, out k);
+            if (k != null && k.Dead.Contains(remote.Address.ToString())) throw new InvalidOperationException("this address doesn't answer on this PC");
+            return null;
+        }
+
+        // Which of a server's addresses don't answer while another one does. None answers: none of them, so nothing is skipped.
+        public static HashSet<string> Dead(IPAddress[] all, int port)
+        {
+            var dead = new HashSet<string>();
+            if (all.Length < 2) return dead;
+            object gate = new object();
+            var up = new HashSet<string>();
+            int done = 0;
+            var socks = new List<Socket>();
+            foreach (var a in all)
+            {
+                IPAddress addr = a;
+                try
+                {
+                    var s = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                    socks.Add(s);
+                    s.BeginConnect(new IPEndPoint(addr, port), r =>
+                    {
+                        bool ok = false;
+                        try { s.EndConnect(r); ok = true; }
+                        catch (Exception) { ok = false; }   // (refused, no route, or closed below)
+                        lock (gate) { if (ok) up.Add(addr.ToString()); done++; Monitor.PulseAll(gate); }
+                    }, null);
+                }
+                catch (Exception) { lock (gate) done++; }   // (no IPv6 on this PC: it won't answer)
+            }
+            var w = Stopwatch.StartNew();
+            long first = -1;
+            lock (gate)
+            {
+                while (done < all.Length)
+                {
+                    if (first < 0 && up.Count > 0) first = w.ElapsedMilliseconds;
+                    long left = (first < 0 ? WAIT : first + GRACE) - w.ElapsedMilliseconds;
+                    if (left <= 0) break;
+                    Monitor.Wait(gate, (int)left);
+                }
+                if (up.Count > 0) foreach (var a in all) if (!up.Contains(a.ToString())) dead.Add(a.ToString());
+            }
+            foreach (var s in socks) s.Close();
+            return dead;
+        }
+    }
+
     public static class Release
     {
         public const string Repo = "SYMPLYSCK/SurrounSync";
@@ -1000,7 +1115,7 @@ namespace SurrounSyncShared
                 long len = new FileInfo(file).Length;
                 if (len > MaxStore) { error = "over " + MaxStore / (1024 * 1024) + " MB"; return null; }
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
-                var req = (HttpWebRequest)WebRequest.Create(url + "/v1/reports");
+                var req = Reach.Create(url + "/v1/reports");
                 req.Method = "POST";
                 req.ContentType = "application/zip";
                 req.ContentLength = len;
@@ -1025,6 +1140,8 @@ namespace SurrounSyncShared
             {
                 var r = we.Response as HttpWebResponse;
                 error = r != null ? "the report store answered " + (int)r.StatusCode : we.Message;
+                // (left open it holds one of the two connections .NET allows to that server, the Realm calls' too)
+                if (r != null) r.Close(); else Reach.Forget(url);
                 return null;
             }
             catch (Exception e) { error = e.Message; return null; }
@@ -1042,7 +1159,7 @@ namespace SurrounSyncShared
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
                 var data = Encoding.UTF8.GetBytes("{\"post\":" + JsonString(post) + ",\"title\":" + JsonString(title)
                     + ",\"text\":" + JsonString(text) + ",\"who\":" + JsonString(who) + "}");
-                var req = (HttpWebRequest)WebRequest.Create(url + "/v1/reports/" + name + "/post");
+                var req = Reach.Create(url + "/v1/reports/" + name + "/post");
                 req.Method = "POST";
                 req.ContentType = "application/json";
                 req.ContentLength = data.Length;
@@ -1057,6 +1174,7 @@ namespace SurrounSyncShared
             {
                 var r = we.Response as HttpWebResponse;
                 error = r != null ? "the report server answered " + (int)r.StatusCode : we.Message;
+                if (r != null) r.Close(); else Reach.Forget(url);
                 return false;
             }
             catch (Exception e) { error = e.Message; return false; }

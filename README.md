@@ -5,7 +5,7 @@
 <h1 align="center">SurrounSync</h1>
 
 <p align="center">
-  Co-op for SurrounDead. Up to four players over Steam, no server or port forwarding needed.<br>
+  Co-op for SurrounDead. Up to six players over Steam, no server or port forwarding needed.<br>
   <a href="https://github.com/SYMPLYSCK/SurrounSync/releases/latest/download/SurrounDeadModLauncher.exe">Download (Mod Launcher)</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#troubleshooting">Help</a>
@@ -13,7 +13,7 @@
 
 ---
 
-SurrounSync is a [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) mod that adds co-op for up to four players to
+SurrounSync is a [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) mod that adds co-op for up to six players to
 SurrounDead. Everyone runs the normal single-player game, and the mod keeps the games in sync: the other players,
 the zombies and AI, loot, doors, cars, weather, airdrops and so on.
 
@@ -71,8 +71,11 @@ when). Removing SurrounSync in the launcher puts back the files it replaced. You
 You don't need to restart to switch roles. Once you're back home you can host, and a host with nobody in their
 world can join someone else.
 
-The host sets the rules for their world in the CO-OP tab: max players (2-4), PvP, item cleanup, who may join
+The host sets the rules for their world in the CO-OP tab: max players (2-6), PvP, item cleanup, who may join
 without asking, teleports, and whether guests can change the weather.
+
+**Playing with 6:** 6-player games have not been performance tested. Make sure the player with the best PC hosts:
+the host's game runs the world for everyone and sends it to every guest.
 
 ## Realms
 
@@ -107,11 +110,11 @@ you turn it on.
 
 | | |
 |---|---|
-| **Players** | movement, sprinting, crouching, clothes and gear, weapons, aiming, animations, flashlights and lasers, a name tag with connection quality |
+| **Players** | movement, sprinting, crouching, clothes and gear, weapons, aiming, animations, flashlights and lasers, a name tag with connection quality, a small arrow at the edge of your screen towards friends you can't see |
 | **Combat** | shots, impacts, blood and gore (with PDS, if both players installed it), grenades and projectiles, hits and kills, damage and medical effects (bleeding, infection, radiation) |
 | **AI** | zombies, bosses, bandits, soldiers, scavengers and animals: looks, movement, health, deaths, corpses. XP goes to whoever made the kill |
 | **Loot** | corpses, containers, storage and crates, dropped items, death bags. Guns keep their magazines and attachments |
-| **World** | time and weather, doors, keycard doors, building, generators and lights, cars (driving, up to four seats, fuel, damage), airdrops, crash and event sites |
+| **World** | time and weather, doors, keycard doors, building, generators and lights, cars (driving, up to six seats, fuel, damage), airdrops, crash and event sites |
 | **Your character** | inventory and quest progress go with you into the co-op world and back, beds in both worlds |
 | **Other** | chat, map pings, teleports, passwords, public games, voice chat (experimental) |
 
@@ -175,7 +178,8 @@ saves and backups stay.
 
 ## Known limitations
 
-- Four players in a world at most.
+- Six players in a world at most. 6-player games have not been performance tested, so let the player with the best PC
+  host.
 - Traders and quests aren't synced yet, and zombies only hear the other players' gunshots, explosions and noise
   makers.
 - Load splitting (a guest far from the host runs the zombies around them) is still experimental.

@@ -103,11 +103,15 @@ local LOOK_BUDGET = 0.006
 local dump_look_in = nil
 local look_anims, look_combat, look_fast_until = 0, nil, 0.0
 
+-- My own pose, the same for every other player: the main link reads it and each link sends it with its own clock (every
+-- link read it for itself: 0.3 ms a frame on a host of 6, kit 2026-12-29). n: how often it was read.
+local my_pose = peers.shared and peers.shared("my_pose", { n = 0 }) or { n = 0 }
+local my_pose_sent = 0
 local my_combat = nil
 local function aim_fields(player)
     local combat, ads, hip, melee, pitch = 0, false, false, false, 0.0
     pcall(function() combat = player.Mesh:GetAnimInstance().BlendSpaceInt or 0 end)
-    my_combat = combat
+    my_pose.combat = combat
     pcall(function() ads = player["IsADS?"] == true end)
     pcall(function() hip = player["HipFire?"] == true end)
     pcall(function() melee = player["InMeleeStance?"] == true end)
@@ -142,13 +146,12 @@ local function move_fields(player)
     local lean, side = 0.0, 0
     pcall(function() lean = tonumber(player.Lean) or 0.0 end)
     pcall(function() if player["LeanLeft?"] == true then side = 1 elseif player["LeanRight?"] == true then side = 2 end end)
-    return string.format(" %.0f %.0f %.0f %.3f %.2f,%d", walk, crouch, stam, now, lean, side)
+    return string.format(" %.0f %.0f %.0f", walk, crouch, stam), string.format("%.2f,%d", lean, side)
 end
 
 local pose_clock = clockmap.new(0.05, 0.25, 0.15)
 local pose_gaps = { seq = nil, got = 0, skipped = 0 }
 
-local pose_line = nil
 local pose_out = posepack.new(2)
 
 -- Standing on a car (the newest pose's base, vehicles.base_line): the ghost is pinned to that spot on our own copy of
@@ -166,11 +169,13 @@ local function on_car(pose)
     return setmetatable(car_view, car_mt)
 end
 local function sample(player)
-    pose_line = nil
+    my_pose.n, my_pose.head = my_pose.n + 1, nil
     pcall(function()
         local l, r, v = player:K2_GetActorLocation(), player:K2_GetActorRotation(), player:GetVelocity()
-        pose_line = string.format("%.1f %.1f %.1f %.1f %.1f %.1f %.1f %d",
-            l.X, l.Y, l.Z, r.Yaw, v.X, v.Y, v.Z, poseline.flags(player)) .. aim_fields(player) .. move_fields(player)
+        local head = string.format("%.1f %.1f %.1f %.1f %.1f %.1f %.1f %d",
+            l.X, l.Y, l.Z, r.Yaw, v.X, v.Y, v.Z, poseline.flags(player)) .. aim_fields(player)
+        local move, lean = move_fields(player)
+        my_pose.head, my_pose.lean = head .. move, lean
     end)
 end
 
@@ -197,7 +202,7 @@ local function status()
         role, rx_count / cfg.phase1.status_interval, age,
         ghost.exists() and ghost.kind() or "none",
         ((gl and pl) and string.format(" %.0f m from you", util.dist(gl, pl) / 100) or "")
-        .. " | zombies: " .. zombies.status() .. " | " .. fire.status() .. " | " .. drops.status() .. " | " .. world.status() .. " | " .. require("mirror.camps").status() .. " | " .. require("mirror.airdrops").status() .. " | " .. require("mirror.prefabs").status() .. " | " .. doors.status() .. " | " .. infest.status() .. " | " .. horde.status() .. " | " .. split.status() .. " | " .. power.status() .. " | " .. require("mirror.towing").status() .. " | " .. require("mirror.startgps").status() .. " | " .. audio.status() .. " | " .. loot.status() .. " | " .. looted.status() .. " | " .. downed.status() .. " | " .. glider.status() .. " | " .. builds.status() .. " | " .. pings.status() .. " | " ..corpses.status() .. " | " .. deathbags.status() .. " | " .. tactical.status() .. " | " .. throwables.status() .. " | " .. vehicles.status() .. " | " .. harvest.status() .. " | " .. pvp.status() .. " | " .. require("mirror.personalspace").status() .. " | " .. require("mirror.dogs").status() .. " | " .. require("mirror.itemclean").status() .. " | " .. require("mirror.bodycap").status() .. " | find misses " .. util.find_misses))
+        .. " | zombies: " .. zombies.status() .. " | " .. fire.status() .. " | " .. drops.status() .. " | " .. world.status() .. " | " .. require("mirror.camps").status() .. " | " .. require("mirror.airdrops").status() .. " | " .. require("mirror.prefabs").status() .. " | " .. require("mirror.rolled").status() .. " | " .. require("mirror.places").status() .. " | " .. doors.status() .. " | " .. infest.status() .. " | " .. horde.status() .. " | " .. split.status() .. " | " .. power.status() .. " | " .. require("mirror.towing").status() .. " | " .. require("mirror.startgps").status() .. " | " .. audio.status() .. " | " .. loot.status() .. " | " .. looted.status() .. " | " .. downed.status() .. " | " .. glider.status() .. " | " .. builds.status() .. " | " .. pings.status() .. " | " ..corpses.status() .. " | " .. deathbags.status() .. " | " .. tactical.status() .. " | " .. throwables.status() .. " | " .. vehicles.status() .. " | " .. harvest.status() .. " | " .. pvp.status() .. " | " .. require("mirror.personalspace").status() .. " | " .. require("mirror.dogs").status() .. " | " .. require("mirror.itemclean").status() .. " | " .. require("mirror.bodycap").status() .. " | find misses " .. util.find_misses))
     rx_count = 0
 end
 
@@ -226,11 +231,24 @@ local function step(name)
     if not tags then perf.glue(name) end
 end
 
--- this link's sleeping systems (perf.naps; keepalive, camps, airdrops, prefabs, voice); arriving in or leaving a
+-- this link's sleeping systems (perf.naps; keepalive, camps, airdrops, prefabs, rolled, voice); arriving in or leaving a
 -- world wakes them all (the guests' settle timers count only in-world time)
 local naps, naps_world = perf.naps(), nil
 local function napped(name, ctx, fn, dt) naps.run(name, dt, util.safe, fn, ctx) end
 local function wake_naps() naps.wake() end
+
+-- Host of 3 and more: a copy for another guest runs the systems that watch for a change and pass messages on every other
+-- frame, half of the copies on one frame and half on the next; what is seen to move, items, shots and answers to a key
+-- stay on every frame. Gives whether it's this copy's frame and the time since its last one.
+local frames, slept = nil, 0.0
+local function other_frame(dt, now_too)
+    if not tags then return true, dt end
+    frames, slept = (frames or tonumber(tags.out:match("%d+$")) or 0) + 1, slept + dt
+    if frames % 2 == 1 and not now_too then return false, 0.0 end
+    local s = slept
+    slept = 0.0
+    return true, s
+end
 
 local started = false
 local cur_peer = nil
@@ -247,17 +265,20 @@ local function on_tick(dt)
     local player = game.player()
 
     send_in = send_in - dt
-    if send_in <= 0 then
+    -- (a copy sends each pose the main link read; none for a while: it reads its own)
+    local fresh_pose = tags and my_pose.n ~= my_pose_sent
+    if fresh_pose or send_in <= (tags and -0.1 or 0) then
         send_in = 1.0 / cfg.phase1.send_hz
-        perf.run("pose", sample, player)
+        if not fresh_pose then perf.run("pose", sample, player) end
+        my_pose_sent, my_combat = my_pose.n, my_pose.combat
         step("send")
-        if pose_line then
+        if my_pose.head then
             local ps = perf.start()
             seq = seq + 1
             -- The car we're driving travels with the pose: same rate, same redundancy. Or the car we stand on.
             -- Segments after the pose, each its own "|".
             local car = vehicles.drive_line() or vehicles.base_line(player)
-            local line = pose_line
+            local line = my_pose.head .. string.format(" %.3f ", now) .. my_pose.lean
             if car then line = line .. "|" .. car end
             link.send(seq, pose_out:pack(seq, line))
             perf.stop("pose.send", ps)
@@ -580,6 +601,7 @@ local function on_tick(dt)
         return
     end
     local iw = session.in_world()
+    local turn, tdt = other_frame(dt, iw ~= naps_world)
     if iw ~= naps_world then naps_world = iw; wake_naps() end
     napped("keepalive", "keepalive.tick", keepalive.tick, dt)
     perf.run("session", util.safe, session.tick, "session.tick", dt)
@@ -587,27 +609,35 @@ local function on_tick(dt)
     perf.run("zombies", util.safe, zombies.tick, "zombies.tick", dt)
     perf.run("fire", util.safe, fire.tick, "fire.tick", dt)
     perf.run("drops", util.safe, drops.tick, "drops.tick", dt)
-    perf.run("world", util.safe, world.tick, "world.tick", dt)
+    if turn then perf.run("world", util.safe, world.tick, "world.tick", tdt) end
     napped("camps", "camps.tick", require("mirror.camps").tick, dt)
     napped("airdrops", "airdrops.tick", require("mirror.airdrops").tick, dt)
     napped("prefabs", "prefabs.tick", require("mirror.prefabs").tick, dt)
-    perf.run("doors", util.safe, doors.tick, "doors.tick", dt)
-    perf.run("infest", util.safe, infest.tick, "infest.tick", dt)
-    perf.run("horde", util.safe, horde.tick, "horde.tick", dt)
-    perf.run("split", util.safe, split.tick, "split.tick", dt)
-    perf.run("jobs", util.safe, util.jobs_tick, "util.jobs_tick", 0.004)
-    perf.run("power", util.safe, power.tick, "power.tick", dt)
-    perf.run("towing", util.safe, require("mirror.towing").tick, "towing.tick", dt)
-    perf.run("startgps", util.safe, require("mirror.startgps").tick, "startgps.tick", dt)
+    napped("rolled", "rolled.tick", require("mirror.rolled").tick, dt)
+    if turn then
+        perf.run("places", util.safe, require("mirror.places").tick, "places.tick", tdt)
+        perf.run("doors", util.safe, doors.tick, "doors.tick", tdt)
+        perf.run("infest", util.safe, infest.tick, "infest.tick", tdt)
+        perf.run("horde", util.safe, horde.tick, "horde.tick", tdt)
+        perf.run("split", util.safe, split.tick, "split.tick", tdt)
+        if not tags then perf.run("jobs", util.safe, util.jobs_tick, "util.jobs_tick", 0.004) end   -- (one list per game)
+        perf.run("power", util.safe, power.tick, "power.tick", tdt)
+        perf.run("towing", util.safe, require("mirror.towing").tick, "towing.tick", tdt)
+        perf.run("startgps", util.safe, require("mirror.startgps").tick, "startgps.tick", tdt)
+    end
     perf.run("audio", util.safe, audio.tick, "audio.tick", dt)
     perf.run("loot", util.safe, loot.tick, "loot.tick", dt)
     perf.run("looted", util.safe, looted.tick, "looted.tick", dt)
-    perf.run("builds", util.safe, builds.tick, "builds.tick", dt)
-    perf.run("pings", util.safe, pings.tick, "pings.tick", dt)
+    if turn then
+        perf.run("builds", util.safe, builds.tick, "builds.tick", tdt)
+        perf.run("pings", util.safe, pings.tick, "pings.tick", tdt)
+    end
     perf.run("netq", util.safe, netq.tick, "netq.tick", dt, first_rx and (now - last_rx) or math.huge)
-    perf.run("chat", util.safe, chat.tick, "chat.tick")
+    if turn then
+        perf.run("chat", util.safe, chat.tick, "chat.tick")
+        perf.run("compat", util.safe, compat.tick, "compat.tick")
+    end
     perf.run("teleport", util.safe, teleport.tick, "teleport.tick", dt)
-    perf.run("compat", util.safe, compat.tick, "compat.tick")
     napped("voice", "voice.tick", voice.tick, dt)
     perf.run("pvp", util.safe, pvp.tick, "pvp.tick", dt)
     perf.run("downed", util.safe, downed.tick, "downed.tick", dt)
@@ -619,12 +649,15 @@ local function on_tick(dt)
     perf.run("lights", util.safe, lights.tick, "lights.tick", dt, remote:newest())
     perf.run("tactical", util.safe, tactical.tick, "tactical.tick", dt)
     perf.run("throwables", util.safe, throwables.tick, "throwables.tick", dt)
-    perf.run("nuke", util.safe, nuke.tick, "nuke.tick", dt)
-    -- (the main link only: a per-player copy would repeat every notice once per guest)
-    perf.run("debugmenu", util.safe, debugmenu.tick, "debugmenu.tick", dt)
     perf.run("vehicles", util.safe, vehicles.tick, "vehicles.tick", dt)
-    perf.run("harvest", util.safe, harvest.tick, "harvest.tick", dt)
-    perf.run("notify", util.safe, notify.tick, "notify.tick", dt)
+    if turn then
+        perf.run("nuke", util.safe, nuke.tick, "nuke.tick", tdt)
+        perf.run("debugmenu", util.safe, debugmenu.tick, "debugmenu.tick", tdt)
+        perf.run("harvest", util.safe, harvest.tick, "harvest.tick", tdt)
+    end
+    -- (the main link only, the messages are the game's: run by every copy, their clock went as many times too fast as
+    -- there were guests, and a message was gone in a second)
+    if not tags then perf.run("notify", util.safe, notify.tick, "notify.tick", dt) end
     -- dev command files run arbitrary Lua (eval): only on test installs (devtest = on)
     if cfg.devtest then perf.run("devtest", util.safe, devtest.tick, "devtest.tick", dt) end
 
@@ -678,11 +711,37 @@ function phase1.menu_watch()
         util.safe(session.menu_tick, "session.menu_tick")
     end
 end
-local menu_watching = false
+-- What the host goes on doing for its guests while it sits in the menu (away.serve), per guest: the link, then what
+-- players trade over it. Saves wait for the first tick after the menu (session.checkpoint only notes that one is due).
+local MENU_SYSTEMS = {
+    { "link.tick", function(dt) link.tick(dt) end },
+    { "loot.tick", function(dt) loot.tick(dt) end },
+    { "looted.tick", function(dt) looted.tick(dt) end },
+    { "corpses.tick", function(dt) corpses.tick(dt) end },
+}
+function phase1.serve_menu()
+    if not started or role ~= "host" or mate or peer_where ~= "joined" then return false end
+    -- (a save loaded from this menu: only the main copy's session hears of it, and a host's session.where() never says)
+    local can = util.valid(game.player()) and not peers.main("mirror.session").loading()
+    return away.serve(can, MENU_SYSTEMS)
+end
+local menu_watching, menu_serving = false, false
+-- (runs only while the host is in its menu: the watch below starts it, it ends itself with the next game tick)
+local function serve_loop()
+    local any = false
+    peers.each("mirror.phase1", function(m) any = m.serve_menu() or any end)
+    if any then return end
+    menu_serving = false
+    return true
+end
 local function watch_menu()
     if menu_watching then return end
     menu_watching = util.game_loop(1000, function()
-        peers.each("mirror.phase1", function(m) m.menu_watch() end)
+        local any = false
+        peers.each("mirror.phase1", function(m) m.menu_watch(); any = m.serve_menu() or any end)
+        if any and not menu_serving then
+            menu_serving = util.game_loop(100, serve_loop, "phase1.serve_menu") ~= nil
+        end
     end, "phase1.menu_watch") ~= nil
 end
 
@@ -706,6 +765,8 @@ function phase1.stop()
     util.safe(downed.stop, "downed.stop")
     util.safe(treat.stop, "treat.stop")
     util.safe(glider.stop, "glider.stop")
+    util.safe(corpses.stop, "corpses.stop")
+    if not mate then util.safe(loot.stop, "loot.stop") end   -- (a mate copy's loot is the game's own one)
     reset_link_state()
     if not tags then peers.stop(); link.bridge_cmd("stop") end
     started, cur_peer = false, nil
@@ -781,6 +842,8 @@ function phase1.init(c, r, peer_id, t)
     require("mirror.camps").init(cfg, role, session, phase1.connected)
     require("mirror.airdrops").init(cfg, role, session, phase1.connected)
     require("mirror.prefabs").init(cfg, role, session, phase1.connected)
+    require("mirror.rolled").init(cfg, role, session, phase1.connected)
+    require("mirror.places").init(cfg, role, session, phase1.connected)
     doors.init(cfg, role, session, phase1.connected)
     infest.init(cfg, role, session, same_world)
     horde.init(cfg, role, session, same_world)

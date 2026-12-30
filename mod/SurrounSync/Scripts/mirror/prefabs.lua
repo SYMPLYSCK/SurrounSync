@@ -36,9 +36,37 @@ local destroyed = {}         -- actors already destroyed here, still listed unti
 local spawned_here = {}      -- line -> true: spawned once in this world (never again, even if it isn't seen)
 local stats = { removed = 0, spawned = 0, sent = 0, no_marker = 0, kept = 0 }
 
--- ours to follow: not a settlement (camps.lua), not a quest's, not the empty templates at the world origin
+-- ours to follow: not a settlement (camps.lua), not a quest's, not the empty templates at the world origin.
+-- Alternate_*: the observatory, held by bandits or by zombies (decompiled 2026-12-29: BP_AlternatePOI_Listener_
+-- Observatory places one of the two by the days its own player survived, then takes itself away; a PrefabMaster child
+-- like the sites). Each game asked its own player, and a guest's game had two of them in one place (kit 2026-12-29).
 local function followed(cls)
-    return cls and cls:find("^Prefab_") and not cls:find("^Prefab_Settlement") and not cls:find("^Prefab_Quest") and true or false
+    if not cls then return false end
+    if cls:find("^Alternate_") then return true end
+    return cls:find("^Prefab_") and not cls:find("^Prefab_Settlement") and not cls:find("^Prefab_Quest") and true or false
+end
+
+local function at_origin(l) return math.abs(l.X) <= 100 and math.abs(l.Y) <= 100 and math.abs(l.Z) <= 100 end
+
+-- A load in place (session.lua, clear_runtime_actors): the persistent level stays, and with it the old world's event sites,
+-- settlement and quest camps. They aren't saved actors, only their containers, wells and traders are, and those are
+-- removed: the empty shell was left standing, one more with every load, and where the host has that very site a guest
+-- kept it as the host's - 7 of 17 camps and crash sites without one crate. They go as a whole: every load places all of
+-- them anew (kit 2026-12-29, a save loaded twice: 17 sites, the settlement and a quest's camp, each beside its old shell).
+function prefabs.clear_old(level)
+    local n = 0
+    for _, s in ipairs(FindAllOf("PrefabMaster_C") or {}) do
+        local cls = util.valid(s) and util.class_name(s) or nil
+        if cls and (cls:find("^Prefab_") or cls:find("^Alternate_")) then
+            local full, l
+            pcall(function() full, l = s:GetFullName(), s:K2_GetActorLocation() end)
+            -- (at the world's origin: a template the game keeps, or one destroyed before)
+            if full and full:find(level, 1, true) and l and not at_origin(l) and pcall(function() s:K2_DestroyActor() end) then
+                n = n + 1
+            end
+        end
+    end
+    if n > 0 then log.info("prefabs: load - removed " .. n .. " event site(s) and camp(s) of the old world") end
 end
 
 local function present()
@@ -49,7 +77,7 @@ local function present()
             local cls = util.class_name(a)
             local l, r
             pcall(function() l, r = a:K2_GetActorLocation(), a:K2_GetActorRotation() end)
-            if followed(cls) and l and (math.abs(l.X) > 100 or math.abs(l.Y) > 100 or math.abs(l.Z) > 100) then
+            if followed(cls) and l and not at_origin(l) then
                 out[#out + 1] = { a = a, cls = cls, X = l.X, Y = l.Y, Z = l.Z, P = r and r.Pitch or 0, Yw = r and r.Yaw or 0,
                                   R = r and r.Roll or 0 }
             end
@@ -171,6 +199,7 @@ end
 -- here"). A guest keeps the prefab class of every spawner that ends in the game instance's ReferencedObjects, as
 -- loottables.lua keeps the loot tables (it outlives worlds; the map loads these classes with every spawner anyway).
 local SPAWNER_CLASSES = { [SPAWNER] = true, BP_PrefabSpawner_Dynamic_C = true }
+local ALTERNATES = "BP_AlternatePOI_Listener_Observatory_C"
 local spawner_cls = {}       -- class address -> is a spawner class
 local kept = {}              -- prefab class address -> true
 local gi_ref = nil
@@ -216,6 +245,17 @@ local function keep_loaded_sites()
         for _, s in ipairs(FindAllOf(cn) or {}) do
             local p
             pcall(function() p = s.Prefab end)
+            if followed(util.fname(p)) then
+                seen = seen + 1
+                if pin(p) then new = new + 1 end
+            end
+        end
+    end
+    -- both kinds of observatory: only the one placed here would stay loaded
+    for _, s in ipairs(FindAllOf(ALTERNATES) or {}) do
+        for _, field in ipairs({ "Base_Prefab", "Alternative_Prefab" }) do
+            local p
+            pcall(function() p = s[field] end)
             if followed(util.fname(p)) then
                 seen = seen + 1
                 if pin(p) then new = new + 1 end

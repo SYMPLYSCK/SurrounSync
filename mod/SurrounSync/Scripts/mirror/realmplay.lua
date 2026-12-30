@@ -1041,7 +1041,7 @@ local function to_main_menu()
     -- Animation goes to the game thread first and the world is left 2 frames later (animgate.lua): destroying the
     -- players and the load wait for animation tasks that were already running (the join freeze, session.lua).
     session.anim_on_game_thread(true)
-    require("mirror.animgate").later(function() ExecuteInGameThread(function()
+    require("mirror.animgate").later(function() util.post(function()
         util.safe(function()
             if not (S and S.step == "armed" and S.auto == "menu") then session.anim_on_game_thread(false); return end
             local gi = FindFirstOf("SD_GameInstance_C")
@@ -1458,7 +1458,7 @@ function realmplay.init(c)
     pcall(function()
         NotifyOnNewObject(NEWGAME, function()
             if not (S and S.step == "armed") or type(ExecuteInGameThread) ~= "function" then return end
-            ExecuteInGameThread(function() util.safe(hook_play, "realmplay.hook_play") end)
+            util.post(function() util.safe(hook_play, "realmplay.hook_play") end)
         end)
     end)
     game.on_tick(function(dt)

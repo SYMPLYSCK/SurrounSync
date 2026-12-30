@@ -1,5 +1,5 @@
 -- Crash breadcrumb: mirror_steps.txt (next to the game exe) holds the mod's last RING_N steps, one fixed-width
--- line each, written round-robin with a sequence number and flushed each time, so after a native crash or a freeze
+-- line each, written round-robin with a sequence number, unbuffered, so after a native crash or a freeze
 -- its newest line names the tick part or hook the game died in (one step alone didn't explain the 2026-10-27
 -- freezes; the bridge puts them back in order, Report.RecentSteps / Diagnose.NewestStep). The last runs' files are
 -- kept as mirror_steps.1-3.txt and the last one's step is logged at start.
@@ -12,7 +12,11 @@ local crumb = {}
 local FILE = "mirror_step.txt"
 local POINTER = "(SurrounSync 1.0.1+: the current mod step is the newest line of mirror_steps.txt)"
 local RING, RING_N, RING_W = "mirror_steps.txt", 64, 100
-local RING_FMT = "%-" .. (RING_W - 1) .. "s\n"
+-- "<seq> <time> <clock> " with the numbers zero-filled, so it is 31 characters wide for 5 days of play, then the step
+local HEAD_FMT, HEAD_W = "%010d %s%010.3f ", 31
+local STEP_W = RING_W - 1 - HEAD_W
+local TAIL_FMT = "%-" .. STEP_W .. "s\n"
+local tails, tails_n, TAILS_MAX = {}, 0, 2000   -- step -> its padded line end
 local out = nil   -- the ring file
 local ring_i, ring_seq = 0, 0
 local enabled = true
@@ -61,6 +65,9 @@ local function open_file()
         local f = io.open(FILE, "w")
         if f then f:write(POINTER, "\n"); f:close() end
         out = io.open(RING, "wb") or false   -- (binary: text mode's \r\n would shift the fixed-width slots)
+        -- each line reaches the system in its one write call, as a write and a flush did (kit 2026-12-29: 3.8 us a
+        -- step with seek, write and flush, 2.3 like this; a host of 6 takes ~350 steps a frame)
+        if out then out:setvbuf("no") end
     end)
     return out
 end
@@ -80,11 +87,17 @@ function crumb.at(step)
     written = written + 1
     local sec = os.time()
     if sec ~= date_sec then date_sec, date_s = sec, os.date("%H:%M:%S ", sec) end
+    step = step or "?"
+    local tail = tails[step]
+    if not tail then
+        if tails_n >= TAILS_MAX then tails, tails_n = {}, 0 end
+        tail = string.format(TAIL_FMT, tostring(step):sub(1, STEP_W))
+        tails[step], tails_n = tail, tails_n + 1
+    end
     -- file methods report failures as return values, so no pcall (no closure per step)
     ring_seq = ring_seq + 1
-    f:seek("set", ring_i * RING_W)
-    f:write(string.format(RING_FMT, string.format("%d %s%.3f %s", ring_seq, date_s, os.clock(), tostring(step)):sub(1, RING_W - 1)))
-    f:flush()
+    if ring_i == 0 then f:seek("set", 0) end   -- (every line is as wide: the next one starts where this one ended)
+    f:write(string.format(HEAD_FMT, ring_seq, date_s, os.clock()) .. tail)
     ring_i = (ring_i + 1) % RING_N
 end
 

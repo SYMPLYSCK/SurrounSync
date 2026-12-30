@@ -1841,7 +1841,8 @@ def settings():
         vals = [v[1] for v in row["values"].values()]
         check(vals == ["off", "xbox", "playstation"], "values OFF / XBOX / PLAYSTATION")
         check(row.extra == "BINDINGS", "the row has a second button: BINDINGS")
-    n = L.eval("#MS.LIST")
+    # (settings with a row of their own: ARROW is the NAME TAGS row's second button)
+    n = L.eval("(function() local c = 0; for _, o in ipairs(MS.LIST) do if not o.no_row then c = c + 1 end end; return c end)()")
     L.execute("MS.init()")
 
     def hint():
